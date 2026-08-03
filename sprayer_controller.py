@@ -132,8 +132,34 @@ class OctoPrintClient:
             )
         self._submit(_do, on_success, on_error)
 
-    def connect_printer(self, on_success=None, on_error=None):
-        """POST api/connection to (re)connect OctoPrint to the printer."""
+    def send_emergency_stop(self, on_success=None, on_error=None):
+        """POST M112 on its own dedicated thread, bypassing the shared work
+        queue entirely so it can never be delayed by in-flight or queued
+        requests. Uses a short (~2s) timeout and a plain module-level
+        requests.post (not self._session) so it shares no state at all with
+        whatever the worker thread is doing."""
+        def _run_estop():
+            try:
+                response = requests.post(
+                    f"{self.base_url}api/printer/command",
+                    headers=self._json_headers(),
+                    json={"commands": ["M112"]},
+                    timeout=2,
+                )
+            except Exception as exc:
+                if on_error:
+                    self.result_queue.put((on_error, exc))
+                else:
+                    logger.error(f"M112 emergency send failed: {exc}")
+            else:
+                if on_success:
+                    self.result_queue.put((on_success, response))
+        threading.Thread(target=_run_estop, daemon=True).start()
+
+    def connect_printer(self, port=None, on_success=None, on_error=None):
+        """POST api/connection to (re)connect OctoPrint to the printer. Pass
+        an explicit port to avoid OctoPrint silently landing on another
+        configured port (e.g. its Virtual Printer) via autoconnect."""
         def _do():
             payload = {
                 "command": "connect",
@@ -141,10 +167,45 @@ class OctoPrintClient:
                 "save": True,
                 "autoconnect": True,
             }
+            if port:
+                payload["port"] = port
             return self._session.post(
                 f"{self.base_url}api/connection",
                 headers=self._json_headers(),
                 json=payload,
+                timeout=10,
+            )
+        self._submit(_do, on_success, on_error)
+
+    def disconnect_printer(self, on_success=None, on_error=None):
+        """POST api/connection {"command": "disconnect"}."""
+        def _do():
+            return self._session.post(
+                f"{self.base_url}api/connection",
+                headers=self._json_headers(),
+                json={"command": "disconnect"},
+                timeout=10,
+            )
+        self._submit(_do, on_success, on_error)
+
+    def start_job(self, on_success=None, on_error=None):
+        """POST api/job {"command": "start"}."""
+        def _do():
+            return self._session.post(
+                f"{self.base_url}api/job",
+                headers=self._json_headers(),
+                json={"command": "start"},
+                timeout=10,
+            )
+        self._submit(_do, on_success, on_error)
+
+    def cancel_job(self, on_success=None, on_error=None):
+        """POST api/job {"command": "cancel"}."""
+        def _do():
+            return self._session.post(
+                f"{self.base_url}api/job",
+                headers=self._json_headers(),
+                json={"command": "cancel"},
                 timeout=10,
             )
         self._submit(_do, on_success, on_error)
@@ -173,6 +234,15 @@ class OctoPrintClient:
             )
         self._submit(_do, on_success, on_error)
 
+    def get_printer(self, on_success=None, on_error=None):
+        """GET api/printer (state.flags + temperatures). Returns HTTP 409 when
+        OctoPrint has no active printer connection."""
+        def _do():
+            return self._session.get(
+                f"{self.base_url}api/printer", headers=self._json_headers(), timeout=5
+            )
+        self._submit(_do, on_success, on_error)
+
     def get_connection(self, on_success=None, on_error=None):
         """GET api/connection."""
         def _do():
@@ -193,24 +263,82 @@ class MachineState(Enum):
 
 class MachineStateManager:
     """Polls OctoPrint every interval_ms on the background worker thread and
-    derives a coarse MachineState from api/connection + api/job. Subscribers
-    are notified on the Tk main thread whenever the state actually changes."""
+    derives a coarse MachineState from GET api/printer's boolean state.flags
+    (operational/printing/paused/pausing/cancelling/error/closedOrError/ready).
+    GET api/connection is used only to decide DISCONNECTED. Subscribers are
+    notified on the Tk main thread whenever the state actually changes.
 
-    def __init__(self, client):
+    ESTOPPED is never inferred from polling -- it is only ever set by
+    trigger_estop() (called from the E-STOP control action) and only ever
+    cleared by clear_estop() (called from the reset/reconnect flow). OctoPrint's
+    error/closedOrError flags may corroborate an active ESTOPPED state in the
+    debug log, but polling can never set or clear it on its own.
+    """
+
+    def __init__(self, client, debug=False):
         self.client = client
         self.state = MachineState.DISCONNECTED
         self._subscribers = []
+        self._flags_subscribers = []
+        self._estop_corroboration_subscribers = []
+        self._progress_subscribers = []
         self._polling = False
+        self._state_debug = debug
+        self._estop_active = False
+        self._last_connected = None  # None = haven't heard from api/connection yet
+        self._last_flags = None
 
     def subscribe(self, callback):
         self._subscribers.append(callback)
 
+    def subscribe_flags(self, callback):
+        """callback(flags: dict|None) is invoked on the Tk main thread every
+        time a fresh api/printer poll result lands, regardless of whether it
+        caused a state transition. Used to observe raw flags (e.g.
+        'cancelling') that a fast transition could otherwise skip between
+        poll ticks -- state transitions alone aren't reliable enough to
+        classify why a run ended."""
+        self._flags_subscribers.append(callback)
+
+    def subscribe_estop_corroboration(self, callback):
+        """callback() is invoked on the Tk main thread each time polling
+        observes the board reporting error/closedOrError while ESTOPPED is
+        latched. Used only to confirm an emergency stop actually took effect;
+        it never sets or clears ESTOPPED itself."""
+        self._estop_corroboration_subscribers.append(callback)
+
+    def subscribe_progress(self, callback):
+        """callback(progress: dict|None) is invoked on the Tk main thread
+        every time a fresh api/job poll result lands. progress has keys
+        'completion' (percent, or None), 'filepos', and 'size' (any may be
+        None). Purely a raw-data feed -- deciding what to do with it (e.g.
+        retaining it only while PRINTING) is a GUI-level concern."""
+        self._progress_subscribers.append(callback)
+
     def _set_state(self, new_state):
         if new_state == self.state:
             return
+        old_state = self.state
         self.state = new_state
+        if self._state_debug:
+            logger.info(f"[state-debug] MachineState transition: {old_state.value} -> {new_state.value}")
         for cb in self._subscribers:
             cb(new_state)
+
+    # ---- app-driven ESTOPPED latch (stubs for the E-STOP / reset flow) ----
+
+    def trigger_estop(self):
+        """Latch ESTOPPED. Call this from the E-STOP control action. Never
+        called automatically from polling."""
+        self._estop_active = True
+        self._set_state(MachineState.ESTOPPED)
+
+    def clear_estop(self):
+        """Release the ESTOPPED latch. Call this from the reset/reconnect
+        flow. The next poll cycle re-derives state normally from flags."""
+        self._estop_active = False
+
+    # ---- polling ----
 
     def start_polling(self, interval_ms=1000):
         self._polling = True
@@ -222,61 +350,248 @@ class MachineStateManager:
     def _poll_once(self, interval_ms):
         if not self._polling:
             return
-        self.client.get_connection(on_success=self._on_connection, on_error=self._on_poll_error)
-        self.client.get_job(on_success=self._on_job, on_error=self._on_poll_error)
+        self.client.get_connection(on_success=self._on_connection, on_error=self._on_connection_error)
+        self.client.get_printer(on_success=self._on_printer, on_error=self._on_printer_error)
+        self.client.get_job(on_success=self._on_job_progress, on_error=self._on_job_progress_error)
         root.after(interval_ms, lambda: self._poll_once(interval_ms))
 
+    @staticmethod
+    def _extract_progress(data):
+        progress = data.get("progress") or {}
+        job = data.get("job") or {}
+        file_info = job.get("file") or {}
+        return {
+            "completion": progress.get("completion"),
+            "filepos": progress.get("filepos"),
+            "size": file_info.get("size"),
+        }
+
+    def _on_job_progress(self, response):
+        progress = None
+        try:
+            if response.status_code == 200:
+                progress = self._extract_progress(response.json())
+        except Exception:
+            progress = None
+        if self._state_debug:
+            logger.info(f"[state-debug] api/job progress: {progress}")
+        for cb in self._progress_subscribers:
+            cb(progress)
+
+    def _on_job_progress_error(self, exc):
+        if self._state_debug:
+            logger.info(f"[state-debug] api/job poll error: {exc}")
+        for cb in self._progress_subscribers:
+            cb(None)
+
     def _on_connection(self, response):
+        raw = None
+        connected = False
         try:
-            if response.status_code != 200:
-                self._set_state(MachineState.ERROR)
-                return
-            state_text = response.json().get("current", {}).get("state", "")
+            if response.status_code == 200:
+                raw = response.json()
+                # "Closed"/"Offline" are OctoPrint's documented states for no
+                # active serial connection; anything else counts as connected.
+                state_text = raw.get("current", {}).get("state", "")
+                connected = state_text not in ("Closed", "Offline", "")
         except Exception:
-            self._set_state(MachineState.ERROR)
+            connected = False
+        self._last_connected = connected
+        if self._state_debug:
+            logger.info(f"[state-debug] api/connection: connected={connected} raw={raw}")
+        self._recompute()
+
+    def _on_connection_error(self, exc):
+        self._last_connected = False
+        if self._state_debug:
+            logger.info(f"[state-debug] api/connection poll error: {exc}")
+        self._recompute()
+
+    def _on_printer(self, response):
+        flags = None
+        try:
+            if response.status_code == 200:
+                flags = response.json().get("state", {}).get("flags", {})
+            # 409 = OctoPrint has no active printer connection; leave flags=None.
+        except Exception:
+            flags = None
+        self._last_flags = flags
+        if self._state_debug:
+            logger.info(f"[state-debug] api/printer: status={response.status_code} flags={flags}")
+        for cb in self._flags_subscribers:
+            cb(flags)
+        self._recompute()
+
+    def _on_printer_error(self, exc):
+        self._last_flags = None
+        if self._state_debug:
+            logger.info(f"[state-debug] api/printer poll error: {exc}")
+        for cb in self._flags_subscribers:
+            cb(None)
+        self._recompute()
+
+    def _recompute(self):
+        if self._estop_active:
+            # Latched: never set/clear ESTOPPED here. Corroborating error/
+            # closedOrError flags are reported to subscribers (used to confirm
+            # M112 actually took effect) every poll it's observed -- harmless
+            # to report repeatedly since request_close() is itself gated.
+            corroborated = bool(self._last_flags and (
+                self._last_flags.get("error") or self._last_flags.get("closedOrError")
+            ))
+            if self._state_debug:
+                logger.info(f"[state-debug] ESTOPPED latched; connected={self._last_connected} "
+                            f"flags={self._last_flags} corroborated={corroborated}")
+            if corroborated:
+                for cb in self._estop_corroboration_subscribers:
+                    cb()
             return
 
-        # Best-effort text match against OctoPrint's connection state string --
-        # not all OctoPrint versions phrase these identically. Verify against
-        # the actual server version if ESTOPPED/DISCONNECTED don't trigger right.
-        low = state_text.lower()
-        if "halt" in low or "kill" in low:
-            self._set_state(MachineState.ESTOPPED)
-        elif "closed" in low or "offline" in low or state_text == "":
+        if self._last_connected is False:
             self._set_state(MachineState.DISCONNECTED)
-        elif "error" in low:
-            self._set_state(MachineState.ERROR)
-        # Otherwise leave the current state as-is; _on_job refines IDLE vs PRINTING.
+            return
+        if self._last_connected is None:
+            return  # haven't heard from api/connection yet this session
 
-    def _on_job(self, response):
-        if self.state in (MachineState.DISCONNECTED, MachineState.ESTOPPED, MachineState.ERROR):
-            return  # connection state takes priority
-        try:
-            if response.status_code != 200:
-                return
-            job_state = response.json().get("state", "")
-        except Exception:
+        flags = self._last_flags
+        if not flags:
+            # Connected per api/connection, but api/printer has no flags yet
+            # (e.g. a transient 409 right after connect/disconnect).
+            self._set_state(MachineState.DISCONNECTED)
             return
 
-        if job_state in ("Printing", "Printing from SD"):
-            self._set_state(MachineState.PRINTING)
-        elif job_state in ("Cancelling", "Pausing"):
+        if flags.get("closedOrError") or flags.get("error"):
+            self._set_state(MachineState.ERROR)
+        elif flags.get("cancelling") or flags.get("pausing"):
             self._set_state(MachineState.STOPPING)
-        elif job_state in ("Operational", "Paused"):
+        elif flags.get("printing"):
+            self._set_state(MachineState.PRINTING)
+        elif flags.get("operational"):
             self._set_state(MachineState.IDLE)
-        elif job_state in ("Error", "Offline after error"):
-            self._set_state(MachineState.ERROR)
-        elif job_state in ("Offline", "Closed"):
+        else:
             self._set_state(MachineState.DISCONNECTED)
-
-    def _on_poll_error(self, exc):
-        logger.debug(f"State poll failed: {exc}")
-        self._set_state(MachineState.DISCONNECTED)
 
 
 result_queue = queue.Queue()
 octoprint_client = OctoPrintClient(OCTOPRINT_URL, API_KEY, result_queue)
-machine_state = MachineStateManager(octoprint_client)
+STATE_DEBUG = "--state-debug" in sys.argv
+machine_state = MachineStateManager(octoprint_client, debug=STATE_DEBUG)
+
+# ---- run-finished events ----
+# Evidence accumulates independently and order-agnostically as it's observed
+# (E-STOP pressed, Stop Print clicked, a cancelling flag seen, an error/
+# disconnect observed, progress readings) -- see _fresh_run_evidence(). Every
+# close trigger just records its evidence and calls request_close(); that is
+# the single entry point that runs the confirmatory api/job fetch and the
+# _classify_and_finalize() precedence exactly once per run (via the
+# _run_active/_close_requested gate below), regardless of which trigger
+# calls it first or what order the evidence arrived in.
+run_finished_subscribers = []
+_run_active = False        # True from Start Print success until the run is fully closed
+_close_requested = False   # True from the first request_close() call until closed; guards the confirmatory fetch
+COMPLETION_THRESHOLD_PERCENT = 99.5
+
+def _fresh_run_evidence():
+    return {
+        'estop_latched': False,
+        'gui_stop_requested': False,
+        'cancelling_observed': False,
+        'error_or_disconnect_observed': False,
+        'last_known_progress': None,    # retained while PRINTING, from each api/job poll
+        'close_time_progress': None,    # populated once by request_close()'s confirmatory fetch
+    }
+
+_run_evidence = _fresh_run_evidence()
+
+def subscribe_run_finished(callback):
+    """callback(record: dict) is invoked on the Tk main thread when a print
+    run ends. record has keys 'reason' (one of 'completed', 'user_stop',
+    'emergency_stop', 'external_cancel', 'error') and
+    'last_known_completion_percent' (float or None)."""
+    run_finished_subscribers.append(callback)
+
+def request_close():
+    """Single entry point for every close trigger. Safe to call multiple
+    times, from any evidence source, in any order -- only the first call
+    after a run starts does anything: it makes one confirmatory api/job
+    fetch (falling back to the last-known progress if that fetch is
+    unusable) and then classifies via _classify_and_finalize()."""
+    global _close_requested
+    if not _run_active:
+        if _run_evidence.get('estop_latched'):
+            # E-STOP with no active run: nothing to close and no record to
+            # attach it to, but this must never go silent.
+            logger.info("E-STOP confirmed delivered (no active print run to close).")
+        return
+    if _close_requested:
+        return
+    _close_requested = True
+
+    def _on_success(response):
+        raw = None
+        progress = None
+        try:
+            if response.status_code == 200:
+                raw = response.json()
+                progress = MachineStateManager._extract_progress(raw)
+        except Exception:
+            raw = None
+            progress = None
+        if STATE_DEBUG:
+            logger.info(f"[state-debug] close-time api/job raw payload: {raw}")
+        if not progress or (progress.get("completion") is None and progress.get("filepos") is None):
+            progress = _run_evidence.get('last_known_progress')
+            if STATE_DEBUG:
+                logger.info(f"[state-debug] close-time fetch had no usable progress; falling back to last-known: {progress}")
+        _run_evidence['close_time_progress'] = progress
+        _classify_and_finalize()
+
+    def _on_error(exc):
+        logger.debug(f"Confirmatory api/job fetch failed: {exc}; using last-known progress.")
+        _run_evidence['close_time_progress'] = _run_evidence.get('last_known_progress')
+        _classify_and_finalize()
+
+    octoprint_client.get_job(on_success=_on_success, on_error=_on_error)
+
+def _classify_and_finalize():
+    """Fixed precedence -- direct observation always outranks progress
+    inference:
+      1. estop_latched              -> emergency_stop
+      2. gui_stop_requested          -> user_stop
+      3. cancelling_observed         -> external_cancel
+      4. error_or_disconnect_observed -> error
+      5. otherwise, progress >= threshold -> completed, else external_cancel
+    Only reached once _run_active is guaranteed True and close_time_progress
+    has been populated (by the fetch or its fallback)."""
+    global _run_active
+    progress = _run_evidence.get('close_time_progress')
+    completion_percent = progress.get("completion") if progress else None
+
+    if _run_evidence.get('estop_latched'):
+        reason = "emergency_stop"
+    elif _run_evidence.get('gui_stop_requested'):
+        reason = "user_stop"
+    elif _run_evidence.get('cancelling_observed'):
+        reason = "external_cancel"
+    elif _run_evidence.get('error_or_disconnect_observed'):
+        reason = "error"
+    elif _progress_indicates_completion(progress):
+        reason = "completed"
+    else:
+        reason = "external_cancel"
+
+    _run_active = False
+    record = {"reason": reason, "last_known_completion_percent": completion_percent}
+    logger.info(f"Run finished: reason={reason} last_known_completion_percent={completion_percent}")
+
+    if reason == "completed":
+        # Belt-and-suspenders only for this path: user_stop/emergency_stop
+        # each zero the servo directly themselves elsewhere, and an external
+        # cancel is already covered by OctoPrint's afterPrintCancelled script.
+        octoprint_client.send_commands(["M280 P0 S0"], on_success=_on_completion_servo_zero, on_error=_on_completion_servo_zero_error)
+
+    for cb in run_finished_subscribers:
+        cb(record)
 
 
 def drain_octoprint_results():
@@ -750,12 +1065,15 @@ def write_gcode(filename, paths):
         f.write("G4 P250\n")  #Dwell 250ms for servo to move
 
         # ===== Shutdown =====
+        f.write("M280 P0 S0\n")  # belt-and-suspenders: ensure spray is off before returning home
         # Return to origin
         f.write("G28 X Y\n")
         f.write(f"G1 Z-{z_start}\n")
         #f.write(f"G0 X-{xnew:.1f} Y-{y_start} Z-{z_start}\n")
 
         logger.info(f"Gcode file is generated with servo angle:{servo_angle}")
+
+    _update_control_buttons(machine_state.state)
 
 
 
@@ -1288,7 +1606,7 @@ def on_closing():
     # generate_button.config(state="disabled") 
 
 def finish(): # Runs when the finish shape button is clicked
-    global path_file, original_paths, CURRENT_X, CURRENT_Y
+    global path_file, original_paths, CURRENT_X, CURRENT_Y, _last_generated_params
 
     if path_lb.get() == "--":  #checks that a shape is selected first
         mb.showwarning("Warning!!", "Please select a path")
@@ -1296,6 +1614,7 @@ def finish(): # Runs when the finish shape button is clicked
     print(path_file)
     path_clicked()
     write_gcode(path_file, original_paths)
+    _last_generated_params = _current_gen_snapshot()
     # CURRENT_X = 0.0
     # CURRENT_Y = 0.0
     logger.info(f"{path_file} generated")
@@ -1303,6 +1622,254 @@ def finish(): # Runs when the finish shape button is clicked
     on_closing()
 
 
+# =========================
+# MACHINE / PRINT CONTROL
+# =========================
+_last_generated_params = None
+
+def _current_gen_snapshot():
+    return (
+        lb.get(), path_lb.get(), width_tb.get(), length_tb.get(), metric_option.get(),
+        SPRAYER_WIDTH, OVERRUN, NUM_PASSES, FEEDRATE, servoDegreetb.get(),
+        WORK_HOME_X, WORK_HOME_Y,
+    )
+
+def regenerate_if_stale():
+    """Regenerates path_file from the current GUI parameters if they've
+    changed since the last generation, or if nothing has been generated yet.
+    Used by Start Print so a stale file never gets uploaded."""
+    global _last_generated_params
+    if shape_to_draw is None:
+        logger.warning("Please select a shape before starting a print.")
+        return
+    snapshot = _current_gen_snapshot()
+    if path_file == "" or snapshot != _last_generated_params:
+        path_clicked()
+        if path_file == "":
+            return  # path_clicked() already warned (e.g. no path type selected)
+        write_gcode(path_file, original_paths)
+        _last_generated_params = snapshot
+        logger.info("Regenerated G-code for the current parameters.")
+    else:
+        logger.debug("G-code is already current; skipping regeneration.")
+
+def connect_machine():
+    def _on_success(response):
+        if response.status_code == 204:
+            logger.info("Connect command sent to OctoPrint.")
+        else:
+            logger.error(f"Connect failed: {response.status_code} - {response.text}")
+
+    def _on_error(exc):
+        logger.error(f"Failed to send connect command: {exc}")
+
+    octoprint_client.connect_printer(port=ARDUINO_PORT, on_success=_on_success, on_error=_on_error)
+
+def disconnect_machine():
+    def _on_success(response):
+        if response.status_code == 204:
+            logger.info("Disconnect command sent to OctoPrint.")
+        else:
+            logger.error(f"Disconnect failed: {response.status_code} - {response.text}")
+
+    def _on_error(exc):
+        logger.error(f"Failed to send disconnect command: {exc}")
+
+    octoprint_client.disconnect_printer(on_success=_on_success, on_error=_on_error)
+
+def start_print():
+    regenerate_if_stale()
+    if path_file == "":
+        logger.warning("No path generated; cannot start print.")
+        return
+    full_path = f"/home/ucei/Documents/UCEI/{path_file}"
+
+    def _on_start_success(response):
+        global _run_active, _close_requested, _run_evidence
+        if response.status_code == 204:
+            _run_active = True
+            _close_requested = False
+            _run_evidence = _fresh_run_evidence()
+            logger.info("Print job started.")
+        else:
+            logger.error(f"Start job failed: {response.status_code} - {response.text}")
+
+    def _on_start_error(exc):
+        logger.error(f"Failed to start print job: {exc}")
+
+    def _on_upload_success(response):
+        if response.status_code != 201:
+            logger.error(f"Upload failed: {response.text}")
+            return
+        logger.info("File uploaded; starting print job.")
+        octoprint_client.start_job(on_success=_on_start_success, on_error=_on_start_error)
+
+    def _on_upload_error(exc):
+        logger.error(f"Upload failed: {exc}")
+
+    octoprint_client.upload_file(full_path, select=True, print_now=False,
+                                  on_success=_on_upload_success, on_error=_on_upload_error)
+
+def stop_print():
+    _run_evidence['gui_stop_requested'] = True  # set synchronously, before any
+                                                 # network call, so it always
+                                                 # outranks other evidence in
+                                                 # the classifier regardless of
+                                                 # arrival order
+
+    def _on_servo_zero(response):
+        if response.status_code != 204:
+            logger.error(f"Failed to zero servo after stop: {response.status_code} - {response.text}")
+
+    def _on_servo_zero_error(exc):
+        logger.error(f"Failed to zero servo after stop: {exc}")
+
+    def _on_cancel_success(response):
+        if response.status_code == 204:
+            logger.info("Print cancelled.")
+        else:
+            logger.error(f"Cancel failed: {response.status_code} - {response.text}")
+        octoprint_client.send_commands(["M280 P0 S0"], on_success=_on_servo_zero, on_error=_on_servo_zero_error)
+        request_close()
+
+    def _on_cancel_error(exc):
+        logger.error(f"Failed to cancel print: {exc}")
+        request_close()  # gui_stop_requested evidence is already set; still
+                          # close the run even if the cancel POST itself failed
+
+    octoprint_client.cancel_job(on_success=_on_cancel_success, on_error=_on_cancel_error)
+
+def emergency_stop():
+    """E-STOP: the UI flip to ESTOPPED is synchronous on press -- that part
+    never waits on a network round-trip, and so is recording the
+    estop_latched evidence (which the classifier always ranks first,
+    regardless of when request_close() actually runs). request_close() itself
+    is deliberately NOT called here: the run only actually closes once we
+    have evidence the stop was actually delivered (the M112 POST succeeding,
+    or a state poll observing the board reporting error/closedOrError while
+    latched -- whichever comes first; see _send_estop()/
+    _retry_estop_in_background() and _on_estop_corroborated()). The app must
+    never record an emergency stop that was never delivered.
+
+    M112 is sent on its own dedicated thread (OctoPrintClient.send_emergency_stop),
+    bypassing the shared work queue so it can never be delayed by in-flight or
+    queued requests. On failure it's retried once immediately; if that also
+    fails, an unmissable banner is shown and it keeps retrying in the
+    background until it succeeds or the machine is recovered."""
+    machine_state.trigger_estop()
+    _run_evidence['estop_latched'] = True
+    _send_estop(attempt=1)
+
+def _send_estop(attempt):
+    def _on_success(response):
+        if response.status_code == 204:
+            logger.info(f"M112 emergency stop sent (attempt {attempt}).")
+            request_close()
+            _hide_estop_failure_banner()
+        else:
+            logger.error(f"M112 send returned {response.status_code} - {response.text} (attempt {attempt}).")
+            _estop_send_failed(attempt)
+
+    def _on_error(exc):
+        logger.error(f"Failed to send M112 (attempt {attempt}): {exc}")
+        _estop_send_failed(attempt)
+
+    octoprint_client.send_emergency_stop(on_success=_on_success, on_error=_on_error)
+
+def _estop_send_failed(attempt):
+    if attempt == 1:
+        logger.warning("M112 send failed; retrying immediately.")
+        _send_estop(attempt=2)
+    else:
+        logger.error("E-STOP SEND FAILED after retry -- machine may still be moving. "
+                      "Continuing to retry in the background.")
+        _show_estop_failure_banner()
+        root.after(2000, lambda: _retry_estop_in_background())
+
+def _retry_estop_in_background():
+    if machine_state.state != MachineState.ESTOPPED:
+        return  # recovered (e.g. via Reset & Reconnect) -- stop hammering
+
+    def _on_success(response):
+        if response.status_code == 204:
+            logger.info("M112 emergency stop delivered on background retry.")
+            request_close()
+            _hide_estop_failure_banner()
+        else:
+            logger.error(f"Background M112 retry returned {response.status_code} - {response.text}.")
+            root.after(2000, lambda: _retry_estop_in_background())
+
+    def _on_error(exc):
+        logger.error(f"Background M112 retry failed: {exc}")
+        root.after(2000, lambda: _retry_estop_in_background())
+
+    octoprint_client.send_emergency_stop(on_success=_on_success, on_error=_on_error)
+
+def _on_estop_corroborated():
+    """Wired to machine_state.subscribe_estop_corroboration(). Confirms the
+    stop took effect via the poll path even if the M112 POST itself never
+    comes back (e.g. the halt happens so fast the response never arrives)."""
+    request_close()
+    _hide_estop_failure_banner()
+
+def reset_and_reconnect():
+    """Reset & Reconnect, revealed only while ESTOPPED. Disconnects, reconnects
+    (opening the serial port toggles DTR, which hardware-resets the Mega2560
+    that M112's kill() halted), waits for the board to actually come back
+    online, then zeros the spray servo -- M280 cannot succeed until after the
+    board has rebooted and OctoPrint has re-established the connection."""
+
+    def _on_servo_zeroed(response):
+        if response.status_code != 204:
+            logger.error(f"Failed to zero servo: {response.status_code} - {response.text}")
+        else:
+            logger.info("Servo zeroed after E-STOP reset.")
+
+    def _on_servo_zero_error(exc):
+        logger.error(f"Failed to zero servo after E-STOP reset: {exc}")
+
+    def _poll_for_reconnect(attempts_left):
+        if attempts_left <= 0:
+            logger.error("Board did not come back online after E-STOP reset; "
+                          "servo was not zeroed. Check the connection manually.")
+            return
+
+        def _on_check(response):
+            connected = False
+            try:
+                if response.status_code == 200:
+                    state_text = response.json().get("current", {}).get("state", "")
+                    connected = state_text not in ("Closed", "Offline", "")
+            except Exception:
+                connected = False
+            if connected:
+                logger.info("Board is back online; zeroing spray servo.")
+                machine_state.clear_estop()
+                octoprint_client.send_commands(["M280 P0 S0"], on_success=_on_servo_zeroed, on_error=_on_servo_zero_error)
+            else:
+                root.after(1000, lambda: _poll_for_reconnect(attempts_left - 1))
+
+        def _on_check_error(exc):
+            root.after(1000, lambda: _poll_for_reconnect(attempts_left - 1))
+
+        octoprint_client.get_connection(on_success=_on_check, on_error=_on_check_error)
+
+    def _after_reconnect_command(response):
+        logger.info("Reconnect command sent; waiting for the board to come back online...")
+        _poll_for_reconnect(attempts_left=15)
+
+    def _on_reconnect_error(exc):
+        logger.error(f"Failed to reconnect after E-STOP: {exc}")
+
+    def _after_disconnect(response):
+        octoprint_client.connect_printer(port=ARDUINO_PORT, on_success=_after_reconnect_command, on_error=_on_reconnect_error)
+
+    def _after_disconnect_error(exc):
+        logger.error(f"Failed to disconnect for reset: {exc}")
+        # Try to reconnect anyway.
+        octoprint_client.connect_printer(port=ARDUINO_PORT, on_success=_after_reconnect_command, on_error=_on_reconnect_error)
+
+    octoprint_client.disconnect_printer(on_success=_after_disconnect, on_error=_after_disconnect_error)
 
 
 ###################
@@ -1553,13 +2120,127 @@ generate_button.grid(row=1, column=0, pady=(0, 10))
 machine_state_str = ctk.StringVar(value=f"State: {machine_state.state.value}")
 machine_state_label = ctk.CTkLabel(root, textvariable=machine_state_str, font=ctk.CTkFont(size=12, weight="bold"))
 machine_state_label.grid(row=1, column=1, pady=(0, 10), sticky="w")
+###### MACHINE STATE LABEL #######
+
+###### MACHINE / PRINT CONTROL #######
+control_frame = ctk.CTkFrame(root, fg_color="transparent")
+control_frame.grid(row=3, column=0, columnspan=3, sticky="ew", padx=10, pady=(0, 10))
+
+connect_button = ctk.CTkButton(control_frame, text="Connect", command=connect_machine)
+connect_button.grid(row=0, column=0, padx=5, pady=5)
+
+disconnect_button = ctk.CTkButton(control_frame, text="Disconnect", command=disconnect_machine)
+disconnect_button.grid(row=0, column=1, padx=5, pady=5)
+
+start_print_button = ctk.CTkButton(control_frame, text="Start Print", command=start_print)
+start_print_button.grid(row=0, column=2, padx=5, pady=5)
+
+stop_print_button = ctk.CTkButton(control_frame, text="Stop Print", command=stop_print)
+stop_print_button.grid(row=0, column=3, padx=5, pady=5)
+
+estop_button = ctk.CTkButton(
+    control_frame, text="E-STOP", command=emergency_stop,
+    fg_color="#B00020", hover_color="#7A0016", text_color="white",
+    font=ctk.CTkFont(size=16, weight="bold"), width=120, height=50,
+)
+estop_button.grid(row=0, column=4, padx=(20, 5), pady=5)
+
+reset_reconnect_button = ctk.CTkButton(
+    control_frame, text="Reset & Reconnect", command=reset_and_reconnect,
+    fg_color="#B8860B", hover_color="#8B6508",
+)
+reset_reconnect_button.grid(row=0, column=5, padx=5, pady=5)
+reset_reconnect_button.grid_remove()  # only shown while ESTOPPED
+
+estop_failure_banner = ctk.CTkLabel(
+    root, text="E-STOP SEND FAILED — MACHINE MAY STILL BE MOVING — USE PHYSICAL CUTOFF",
+    fg_color="#B00020", text_color="white", font=ctk.CTkFont(size=16, weight="bold"),
+    corner_radius=0,
+)
+estop_failure_banner.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+estop_failure_banner.grid_remove()
+
+def _show_estop_failure_banner():
+    estop_failure_banner.grid()
+
+def _hide_estop_failure_banner():
+    estop_failure_banner.grid_remove()
+
+def _update_control_buttons(state):
+    connect_button.configure(state="normal" if state == MachineState.DISCONNECTED else "disabled")
+    disconnect_button.configure(state="normal" if state not in (MachineState.DISCONNECTED, MachineState.ESTOPPED) else "disabled")
+    start_print_button.configure(state="normal" if (state == MachineState.IDLE and path_file != "") else "disabled")
+    stop_print_button.configure(state="normal" if state == MachineState.PRINTING else "disabled")
+    estop_button.configure(state="normal" if state != MachineState.DISCONNECTED else "disabled")
+    if state == MachineState.ESTOPPED:
+        reset_reconnect_button.grid()
+    else:
+        reset_reconnect_button.grid_remove()
+
+_previous_machine_state = machine_state.state
+
+def _on_completion_servo_zero(response):
+    if response.status_code != 204:
+        logger.error(f"Failed to zero servo on completion: {response.status_code} - {response.text}")
+
+def _on_completion_servo_zero_error(exc):
+    logger.error(f"Failed to zero servo on completion: {exc}")
+
+def _on_progress_observed(progress):
+    # Retains the freshest progress reading seen *while actually PRINTING*,
+    # so post-run noise (a reset/None reading right after completion or
+    # cancellation) never overwrites the meaningful last-observed value that
+    # request_close()'s close-time tiebreaker falls back on.
+    if machine_state.state == MachineState.PRINTING and progress:
+        _run_evidence['last_known_progress'] = progress
+
+def _progress_indicates_completion(progress):
+    if not progress:
+        return False
+    completion = progress.get("completion")
+    if completion is not None and completion >= COMPLETION_THRESHOLD_PERCENT:
+        return True
+    filepos = progress.get("filepos")
+    size = progress.get("size")
+    if filepos is not None and size is not None and size > 0 and filepos >= size:
+        return True
+    return False
+
+def _on_flags_observed(flags):
+    # Evidence only, never a closer: records whether any poll observed the
+    # printer actively cancelling, independent of discrete state transitions
+    # -- a fast cancel can complete between two poll ticks and skip the
+    # STOPPING state entirely. A GUI-initiated stop also causes OctoPrint to
+    # report cancelling=true, but gui_stop_requested outranks this in the
+    # classifier's fixed precedence, so that overlap is harmless.
+    if flags and flags.get("cancelling"):
+        _run_evidence['cancelling_observed'] = True
 
 def _on_machine_state_changed(new_state):
+    global _previous_machine_state
     machine_state_str.set(f"State: {new_state.value}")
+    _update_control_buttons(new_state)
+    if new_state != MachineState.ESTOPPED:
+        _hide_estop_failure_banner()
+
+    if new_state == MachineState.IDLE and _previous_machine_state in (MachineState.PRINTING, MachineState.STOPPING):
+        request_close()
+    elif new_state in (MachineState.ERROR, MachineState.DISCONNECTED):
+        # No dangling runs: records evidence and requests a close regardless
+        # of which state the run was in right before (PRINTING, STOPPING,
+        # ...); request_close() itself is a no-op if there's no active run.
+        _run_evidence['error_or_disconnect_observed'] = True
+        request_close()
+
+    _previous_machine_state = new_state
 
 machine_state.subscribe(_on_machine_state_changed)
+machine_state.subscribe_flags(_on_flags_observed)
+machine_state.subscribe_progress(_on_progress_observed)
+machine_state.subscribe_estop_corroboration(_on_estop_corroborated)
+_update_control_buttons(machine_state.state)
 machine_state.start_polling(1000)
-###### MACHINE STATE LABEL #######
+###### MACHINE / PRINT CONTROL #######
 
 ###### LOG / FEEDBACK BOX #######
 log_frame = tk.Frame(root)
