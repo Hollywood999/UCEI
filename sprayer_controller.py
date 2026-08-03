@@ -11,6 +11,11 @@ import subprocess
 import numpy as np
 import serial
 import time
+import json
+import os
+import threading
+import queue
+from enum import Enum
 from shapely.geometry import Polygon, LineString, Point
 from shapely.affinity import rotate, translate
 
@@ -40,12 +45,23 @@ path_file = ""
 CURRENT_X = 0.0
 CURRENT_Y = 0.0
 CURRENT_Z = 0.0
+WORK_HOME_X = 0.0  # last position marked via the "Current Work Home" button, relative to physical (G28) home
+WORK_HOME_Y = 0.0
 shape_to_draw = None
-ARDUINO_PORT = '/dev/ttyACM0'
-# ARDUINO_PORT = '/dev/cu.usbmodem11301' # woodpecker arduino - initial prototype
-OCTOPRINT_PORT = 5001
-OCTOPRINT_URL = f"http://127.0.0.1:{OCTOPRINT_PORT}/"
-API_KEY = "ErDYaK23QBxF7Ka27f9zHV2sTz8MAHNWF76mROEJiuw"
+
+def load_config():
+    """Loads connection settings from config.json, which sits next to this
+    script and is gitignored. Rotate the API key by editing that file directly."""
+    config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+    with open(config_path, "r") as f:
+        return json.load(f)
+
+_config = load_config()
+ARDUINO_PORT = _config["arduino_port"]
+OCTOPRINT_PORT = _config["octoprint_port"]
+OCTOPRINT_URL = _config["octoprint_url"]
+API_KEY = _config["api_key"]
+
 logging.basicConfig(level=logging.DEBUG, format='%(levelname)s: %(message)s')
 logger = logging.getLogger()
 
@@ -61,6 +77,221 @@ class TextLogHandler(logging.Handler):
         self.text_widget.insert("end", msg + "\n")
         self.text_widget.see("end")
         self.text_widget.config(state="disabled")
+
+# =========================
+# OCTOPRINT CLIENT (background networking)
+# =========================
+# Every HTTP call to OctoPrint runs on a single background worker thread so the
+# GUI never blocks on a network round-trip. Results/errors come back through
+# result_queue, drained on the Tk main thread by drain_octoprint_results()
+# (scheduled with root.after). Callbacks passed into the client's methods are
+# only ever invoked from that drain loop, so they're safe to touch Tk widgets from.
+
+class OctoPrintClient:
+    def __init__(self, base_url, api_key, result_queue):
+        self.base_url = base_url
+        self.api_key = api_key
+        self.result_queue = result_queue
+        self._session = requests.Session()
+        self._work_queue = queue.Queue()
+        self._worker = threading.Thread(target=self._run, daemon=True)
+        self._worker.start()
+
+    def _json_headers(self):
+        return {"X-Api-Key": self.api_key, "Content-Type": "application/json"}
+
+    def _run(self):
+        while True:
+            job = self._work_queue.get()
+            if job is None:
+                break
+            func, on_success, on_error = job
+            try:
+                result = func()
+            except Exception as exc:
+                if on_error:
+                    self.result_queue.put((on_error, exc))
+                else:
+                    logger.error(f"OctoPrintClient request failed: {exc}")
+            else:
+                if on_success:
+                    self.result_queue.put((on_success, result))
+            self._work_queue.task_done()
+
+    def _submit(self, func, on_success=None, on_error=None):
+        self._work_queue.put((func, on_success, on_error))
+
+    def send_commands(self, commands, on_success=None, on_error=None):
+        """POST api/printer/command with a list of G-code lines."""
+        def _do():
+            return self._session.post(
+                f"{self.base_url}api/printer/command",
+                headers=self._json_headers(),
+                json={"commands": commands},
+                timeout=10,
+            )
+        self._submit(_do, on_success, on_error)
+
+    def connect_printer(self, on_success=None, on_error=None):
+        """POST api/connection to (re)connect OctoPrint to the printer."""
+        def _do():
+            payload = {
+                "command": "connect",
+                "printer_profile": "_default",
+                "save": True,
+                "autoconnect": True,
+            }
+            return self._session.post(
+                f"{self.base_url}api/connection",
+                headers=self._json_headers(),
+                json=payload,
+                timeout=10,
+            )
+        self._submit(_do, on_success, on_error)
+
+    def upload_file(self, filepath, select=True, print_now=False, on_success=None, on_error=None):
+        """POST api/files/local with a local G-code file."""
+        def _do():
+            headers = {"X-Api-Key": self.api_key}
+            payload = {"select": str(select).lower(), "print": str(print_now).lower()}
+            with open(filepath, "rb") as fh:
+                files = {"file": fh}
+                return self._session.post(
+                    f"{self.base_url}api/files/local",
+                    headers=headers,
+                    files=files,
+                    data=payload,
+                    timeout=30,
+                )
+        self._submit(_do, on_success, on_error)
+
+    def get_job(self, on_success=None, on_error=None):
+        """GET api/job."""
+        def _do():
+            return self._session.get(
+                f"{self.base_url}api/job", headers=self._json_headers(), timeout=5
+            )
+        self._submit(_do, on_success, on_error)
+
+    def get_connection(self, on_success=None, on_error=None):
+        """GET api/connection."""
+        def _do():
+            return self._session.get(
+                f"{self.base_url}api/connection", headers=self._json_headers(), timeout=5
+            )
+        self._submit(_do, on_success, on_error)
+
+
+class MachineState(Enum):
+    DISCONNECTED = "Disconnected"
+    IDLE = "Idle"
+    PRINTING = "Printing"
+    STOPPING = "Stopping"
+    ESTOPPED = "E-Stopped"
+    ERROR = "Error"
+
+
+class MachineStateManager:
+    """Polls OctoPrint every interval_ms on the background worker thread and
+    derives a coarse MachineState from api/connection + api/job. Subscribers
+    are notified on the Tk main thread whenever the state actually changes."""
+
+    def __init__(self, client):
+        self.client = client
+        self.state = MachineState.DISCONNECTED
+        self._subscribers = []
+        self._polling = False
+
+    def subscribe(self, callback):
+        self._subscribers.append(callback)
+
+    def _set_state(self, new_state):
+        if new_state == self.state:
+            return
+        self.state = new_state
+        for cb in self._subscribers:
+            cb(new_state)
+
+    def start_polling(self, interval_ms=1000):
+        self._polling = True
+        self._poll_once(interval_ms)
+
+    def stop_polling(self):
+        self._polling = False
+
+    def _poll_once(self, interval_ms):
+        if not self._polling:
+            return
+        self.client.get_connection(on_success=self._on_connection, on_error=self._on_poll_error)
+        self.client.get_job(on_success=self._on_job, on_error=self._on_poll_error)
+        root.after(interval_ms, lambda: self._poll_once(interval_ms))
+
+    def _on_connection(self, response):
+        try:
+            if response.status_code != 200:
+                self._set_state(MachineState.ERROR)
+                return
+            state_text = response.json().get("current", {}).get("state", "")
+        except Exception:
+            self._set_state(MachineState.ERROR)
+            return
+
+        # Best-effort text match against OctoPrint's connection state string --
+        # not all OctoPrint versions phrase these identically. Verify against
+        # the actual server version if ESTOPPED/DISCONNECTED don't trigger right.
+        low = state_text.lower()
+        if "halt" in low or "kill" in low:
+            self._set_state(MachineState.ESTOPPED)
+        elif "closed" in low or "offline" in low or state_text == "":
+            self._set_state(MachineState.DISCONNECTED)
+        elif "error" in low:
+            self._set_state(MachineState.ERROR)
+        # Otherwise leave the current state as-is; _on_job refines IDLE vs PRINTING.
+
+    def _on_job(self, response):
+        if self.state in (MachineState.DISCONNECTED, MachineState.ESTOPPED, MachineState.ERROR):
+            return  # connection state takes priority
+        try:
+            if response.status_code != 200:
+                return
+            job_state = response.json().get("state", "")
+        except Exception:
+            return
+
+        if job_state in ("Printing", "Printing from SD"):
+            self._set_state(MachineState.PRINTING)
+        elif job_state in ("Cancelling", "Pausing"):
+            self._set_state(MachineState.STOPPING)
+        elif job_state in ("Operational", "Paused"):
+            self._set_state(MachineState.IDLE)
+        elif job_state in ("Error", "Offline after error"):
+            self._set_state(MachineState.ERROR)
+        elif job_state in ("Offline", "Closed"):
+            self._set_state(MachineState.DISCONNECTED)
+
+    def _on_poll_error(self, exc):
+        logger.debug(f"State poll failed: {exc}")
+        self._set_state(MachineState.DISCONNECTED)
+
+
+result_queue = queue.Queue()
+octoprint_client = OctoPrintClient(OCTOPRINT_URL, API_KEY, result_queue)
+machine_state = MachineStateManager(octoprint_client)
+
+
+def drain_octoprint_results():
+    """Delivers OctoPrintClient results to their callbacks on the Tk main
+    thread. Scheduled with root.after once root exists."""
+    while True:
+        try:
+            callback, payload = result_queue.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            callback(payload)
+        except Exception:
+            logger.exception("Error handling OctoPrint result callback")
+    root.after(100, drain_octoprint_results)
 
 # =========================
 # PATH GENERATORS
@@ -468,9 +699,10 @@ def write_gcode(filename, paths):
         f.write("G92 Z0\n")  #remove once we get limit switches
         f.write("G0 Z1\n")
         f.write("G0 Z-1\n")
-        # f.write(f"G92 X Y\n")     # moves to work home. work home set by user
-        f.write("G54\n")
-        f.write("G0 X0 Y0\n")
+        # G54 is not compiled into this firmware build (CNC_COORDINATE_SYSTEMS disabled), so the
+        # work home set via the "Current Work Home" jog button is reapplied here with G0 + G92 instead.
+        f.write(f"G0 X{WORK_HOME_X:.2f} Y{WORK_HOME_Y:.2f}\n")
+        f.write("G92 X0 Y0\n")
 
         E=0 #needed for extrusion. octoprint is for 3d printers so if extrusion isn't mentioned, it thinks that nothing is happening
 
@@ -607,28 +839,21 @@ def move_servo():  #updated marlin function
     elif int(angle) >= 0 and int(angle) <= 270: #valid angle set
         new_angle = int(angle)
         logger.info(f"New angle = {new_angle}")
-        
-        headers = {
-            "X-Api-Key": API_KEY,
-            "Content-Type": "application/json"
-        }
-        
-        commands = [f"M280 P0 S{new_angle}","G4 S3", "M280 P0 S0"]
-        
-        payload = {"commands": commands}
-        
-        # payload = {"command": f"M280 P0 S{new_angle}"}
 
-        try:
-            response = requests.post(f"{OCTOPRINT_URL}api/printer/command", headers=headers, json=payload)
+        commands = [f"M280 P0 S{new_angle}","G4 S3", "M280 P0 S0"]
+
+        def _on_success(response):
             if response.status_code == 204:
                 logger.info("Successfully sent servo command to OctoPrint!")
             else:
                 logger.error(f"Error: {response.status_code} - {response.text}")
-        except Exception as e:
-            logger.error(f"Failed to connect to OctoPrint / move servo: {e}")
 
-    else:  # if angle specified is too high or low / invalid input, pass 
+        def _on_error(exc):
+            logger.error(f"Failed to connect to OctoPrint / move servo: {exc}")
+
+        octoprint_client.send_commands(commands, on_success=_on_success, on_error=_on_error)
+
+    else:  # if angle specified is too high or low / invalid input, pass
         new_angle = 0
         logger.warning("Inputted integer outside of bounds. Select an angle between 0 & 270")
         return
@@ -644,18 +869,22 @@ def update_gui_coordinates():
     root.after(500, update_gui_coordinates)
 
 def jog_machine(event):
-    global CURRENT_X, CURRENT_Y, CURRENT_Z
+    global CURRENT_X, CURRENT_Y, CURRENT_Z, WORK_HOME_X, WORK_HOME_Y
     displacement = jog_option.get()
     logger.debug(f"User clicked {displacement} and {event}")
     commands = []
-    headers = {
-            "X-Api-Key": API_KEY,
-            "Content-Type": "application/json"
-        }
     if event=="MOVE":
-        commands = [f"G0 X{CURRENT_X} Y{CURRENT_Y}"]
+        # Record the current jogged coordinate as the work home for future spray jobs.
+        # This is bookkeeping only: the machine doesn't move, and the displayed
+        # coordinate is untouched, since CURRENT_X/Y already reflects real position.
+        WORK_HOME_X = CURRENT_X
+        WORK_HOME_Y = CURRENT_Y
+        logger.info(f"Work home updated to X={WORK_HOME_X:.1f} Y={WORK_HOME_Y:.1f}")
+        return
     elif event=="HOME":
-        commands = [f"G10 L2 P1 X{CURRENT_X} Y{CURRENT_Y}", "G54"]
+        commands = ["G28 X Y"]  # physically home to the X/Y limit switches
+        CURRENT_X = 0.0
+        CURRENT_Y = 0.0
     elif event[-1] == "-":
         commands=["G21", "G91", f"G0 {event}{displacement[:-2]}", "G90"]
         if event[0]=="X": CURRENT_X -= float(displacement[:-2])
@@ -668,16 +897,17 @@ def jog_machine(event):
         else: CURRENT_Y += float(displacement[:-2])
 
     print(CURRENT_X, CURRENT_Y)
-    payload = {"commands": commands}
 
-    try:
-        response = requests.post(f"{OCTOPRINT_URL}api/printer/command", headers=headers, json=payload)
+    def _on_success(response):
         if response.status_code == 204:
             logger.info("Successfully sent jog command to OctoPrint!")
         else:
             logger.error(f"Error: {response.status_code} - {response.text}")
-    except Exception as e:
-        logger.error(f"Failed to connect to OctoPrint / move machine: {e}")
+
+    def _on_error(exc):
+        logger.error(f"Failed to connect to OctoPrint / move machine: {exc}")
+
+    octoprint_client.send_commands(commands, on_success=_on_success, on_error=_on_error)
 
 def is_integer(s):
     try:
@@ -778,24 +1008,21 @@ def open_in_candle(gcode_filename):
         print("Unsupported operating system")
 
 def open_in_octoprint(gcode_filename):
-    # API endpoint for file uploads
-    url = f"{OCTOPRINT_URL}api/files/local"
-    headers = {"X-Api-Key": API_KEY}
-    
-    # 'select': 'true' tells OctoPrint to load it into the viewer immediately
-    # 'print': 'false' ensures it doesn't start moving until you click 'Print'
-    payload = {"select": "true", "print": "false"}
+    # 'select': True tells OctoPrint to load it into the viewer immediately
+    # 'print': False ensures it doesn't start moving until you click 'Print'
+    def _on_success(response):
+        if response.status_code == 201:
+            logger.info("File uploaded and loaded successfully!")
+        else:
+            logger.error(f"Upload failed: {response.text}")
+        webbrowser.open(OCTOPRINT_URL, autoraise=True, new=0)
 
-    with open(gcode_filename, 'rb') as f:
-        files = {'file': f}
-        response = requests.post(url, headers=headers, files=files, data=payload)
+    def _on_error(exc):
+        logger.error(f"Upload failed: {exc}")
+        webbrowser.open(OCTOPRINT_URL, autoraise=True, new=0)
 
-    if response.status_code == 201:
-        logger.info("File uploaded and loaded successfully!")
-    else:
-        logger.error(f"Upload failed: {response.text}")
-
-    webbrowser.open(OCTOPRINT_URL, autoraise=True, new=0)
+    octoprint_client.upload_file(gcode_filename, select=True, print_now=False,
+                                  on_success=_on_success, on_error=_on_error)
 
 def get_width():
     width = width_tb.get()
@@ -1091,6 +1318,8 @@ ctk.set_default_color_theme("dark-blue")
 root = ctk.CTk()
 root.title("Draw Substrate Boundary")
 
+root.after(100, drain_octoprint_results)
+
 root.grid_columnconfigure(0, weight=1)
 root.grid_rowconfigure(0, weight=0) # Keeps tabview tight to the top
 root.grid_rowconfigure(1, weight=1)
@@ -1320,6 +1549,18 @@ ctk.CTkButton(feedrate_frame, width=45, text="Set Feedrate", command=setFeedrate
 generate_button = ctk.CTkButton(root, text="Generate!", command=finish)
 generate_button.grid(row=1, column=0, pady=(0, 10))
 
+###### MACHINE STATE LABEL #######
+machine_state_str = ctk.StringVar(value=f"State: {machine_state.state.value}")
+machine_state_label = ctk.CTkLabel(root, textvariable=machine_state_str, font=ctk.CTkFont(size=12, weight="bold"))
+machine_state_label.grid(row=1, column=1, pady=(0, 10), sticky="w")
+
+def _on_machine_state_changed(new_state):
+    machine_state_str.set(f"State: {new_state.value}")
+
+machine_state.subscribe(_on_machine_state_changed)
+machine_state.start_polling(1000)
+###### MACHINE STATE LABEL #######
+
 ###### LOG / FEEDBACK BOX #######
 log_frame = tk.Frame(root)
 log_frame.grid(row=2, column=0, columnspan=3, sticky="ew", padx=10, pady=5)
@@ -1404,7 +1645,7 @@ z_display = ctk.CTkLabel(jog_panel, textvariable=z_coord_str, font=ctk.CTkFont(s
 z_display.grid(row=5, column=2, columnspan=2, padx=(30,0))
 update_gui_coordinates()
 
-panel_note = ctk.CTkLabel(jog_panel, text="Click ⌂ to set the work home!")
+panel_note = ctk.CTkLabel(jog_panel, text="Click ⌂ to home the machine!")
 panel_note.grid(row=6, columnspan=3, column=0, pady=(5, 0))
 ##### Jog Panel #######
 
