@@ -9,3 +9,4 @@ env/
 __pycache__/
 offset.gcode
 config.json
+work_home_state.json

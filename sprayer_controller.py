@@ -13,9 +13,12 @@ import serial
 import time
 import json
 import os
+import csv
 import threading
 import queue
 from enum import Enum
+from dataclasses import dataclass, asdict, fields
+from datetime import datetime
 from shapely.geometry import Polygon, LineString, Point
 from shapely.affinity import rotate, translate
 
@@ -28,6 +31,7 @@ SPRAYER_WIDTH = 2.5   # in millimeters; 2.5 is default for ucei sprayer
 FEEDRATE = 1000  #default
 OVERRUN = 0
 NUM_PASSES = 1
+JOG_FEEDRATE = 1500  # mm/min used for manual jog moves (separate from the spray-path FEEDRATE)
 BRUSH_ANGLE = 30  #in degrees
 RECTANGLE = "Rectangle"
 OVAL = "Oval"
@@ -45,9 +49,34 @@ path_file = ""
 CURRENT_X = 0.0
 CURRENT_Y = 0.0
 CURRENT_Z = 0.0
-WORK_HOME_X = 0.0  # last position marked via the "Current Work Home" button, relative to physical (G28) home
-WORK_HOME_Y = 0.0
 shape_to_draw = None
+
+WORK_HOME_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "work_home_state.json")
+
+
+def _load_work_home():
+    """Loads the work home saved by a previous session, so it's remembered
+    across restarts by default. Falls back to (0.0, 0.0) if there's no saved
+    state yet or it can't be read -- the "Current Work Home" button (jog
+    panel) is still what sets it for the current session if the user wants
+    a different one."""
+    try:
+        with open(WORK_HOME_STATE_PATH, "r") as f:
+            data = json.load(f)
+        return float(data.get("work_home_x", 0.0)), float(data.get("work_home_y", 0.0))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return 0.0, 0.0
+
+
+def _save_work_home(x, y):
+    try:
+        with open(WORK_HOME_STATE_PATH, "w") as f:
+            json.dump({"work_home_x": x, "work_home_y": y}, f)
+    except OSError as e:
+        logger.error(f"Failed to save work home: {e}")
+
+
+WORK_HOME_X, WORK_HOME_Y = _load_work_home()  # last position marked via the "Current Work Home" button, relative to physical (G28) home
 
 def load_config():
     """Loads connection settings from config.json, which sits next to this
@@ -65,18 +94,39 @@ API_KEY = _config["api_key"]
 logging.basicConfig(level=logging.DEBUG, format='%(levelname)s: %(message)s')
 logger = logging.getLogger()
 
+_log_message_queue = queue.Queue()
+
 class TextLogHandler(logging.Handler):
-    """Custom logging handler that writes log messages into a Tkinter Text widget"""
+    """Writes log messages into a Tkinter Text widget. emit() runs on
+    whichever thread logged the message -- the root logger is DEBUG-level, so
+    urllib3's own per-request debug logging (fired from the OctoPrintClient
+    background worker thread on every HTTP call) reaches this handler too, not
+    just our own GUI-thread log calls. Tk widgets may only be touched from the
+    main thread: touching one from another thread blocks that thread waiting
+    for the main thread to service the cross-thread Tk call, while it's still
+    holding this handler's logging lock -- and if the main thread happens to
+    be mid-log at that exact moment (itself waiting on the same lock), both
+    threads deadlock permanently (the whole window locks up). So emit() only
+    ever queues the formatted message; drain_log_queue() (scheduled with
+    root.after, like drain_octoprint_results()) is what actually touches the
+    widget, always from the main thread."""
     def __init__(self, text_widget):
         super().__init__()
         self.text_widget = text_widget
 
     def emit(self, record):
-        msg = self.format(record)
-        self.text_widget.config(state="normal")
-        self.text_widget.insert("end", msg + "\n")
-        self.text_widget.see("end")
-        self.text_widget.config(state="disabled")
+        _log_message_queue.put(self.format(record))
+
+    def drain(self):
+        while True:
+            try:
+                msg = _log_message_queue.get_nowait()
+            except queue.Empty:
+                break
+            self.text_widget.config(state="normal")
+            self.text_widget.insert("end", msg + "\n")
+            self.text_widget.see("end")
+            self.text_widget.config(state="disabled")
 
 # =========================
 # OCTOPRINT CLIENT (background networking)
@@ -210,6 +260,18 @@ class OctoPrintClient:
             )
         self._submit(_do, on_success, on_error)
 
+    def pause_job(self, action="pause", on_success=None, on_error=None):
+        """POST api/job {"command": "pause", "action": action} where action is
+        'pause' or 'resume'."""
+        def _do():
+            return self._session.post(
+                f"{self.base_url}api/job",
+                headers=self._json_headers(),
+                json={"command": "pause", "action": action},
+                timeout=10,
+            )
+        self._submit(_do, on_success, on_error)
+
     def upload_file(self, filepath, select=True, print_now=False, on_success=None, on_error=None):
         """POST api/files/local with a local G-code file."""
         def _do():
@@ -256,6 +318,7 @@ class MachineState(Enum):
     DISCONNECTED = "Disconnected"
     IDLE = "Idle"
     PRINTING = "Printing"
+    PAUSED = "Paused"
     STOPPING = "Stopping"
     ESTOPPED = "E-Stopped"
     ERROR = "Error"
@@ -462,7 +525,12 @@ class MachineStateManager:
 
         if flags.get("closedOrError") or flags.get("error"):
             self._set_state(MachineState.ERROR)
-        elif flags.get("cancelling") or flags.get("pausing"):
+        elif flags.get("cancelling"):
+            self._set_state(MachineState.STOPPING)
+        elif flags.get("paused"):
+            self._set_state(MachineState.PAUSED)
+        elif flags.get("pausing") or flags.get("resuming"):
+            # Transient, same as cancelling: the machine is between states.
             self._set_state(MachineState.STOPPING)
         elif flags.get("printing"):
             self._set_state(MachineState.PRINTING)
@@ -471,6 +539,8 @@ class MachineStateManager:
         else:
             self._set_state(MachineState.DISCONNECTED)
 
+
+MAX_DRAIN_PER_TICK = 20  # caps how many queued OctoPrint results drain_octoprint_results() processes per tick
 
 result_queue = queue.Queue()
 octoprint_client = OctoPrintClient(OCTOPRINT_URL, API_KEY, result_queue)
@@ -596,8 +666,14 @@ def _classify_and_finalize():
 
 def drain_octoprint_results():
     """Delivers OctoPrintClient results to their callbacks on the Tk main
-    thread. Scheduled with root.after once root exists."""
-    while True:
+    thread. Scheduled with root.after once root exists. Capped per call so
+    that if OctoPrint is slow/unresponsive and a backlog builds up in
+    result_queue, it drains gradually across ticks instead of processing a
+    huge burst in one shot -- an unbounded burst here would still block the
+    Tk event loop for however long that burst takes to process, even though
+    the network calls themselves run on a background thread."""
+    processed = 0
+    while processed < MAX_DRAIN_PER_TICK:
         try:
             callback, payload = result_queue.get_nowait()
         except queue.Empty:
@@ -606,6 +682,7 @@ def drain_octoprint_results():
             callback(payload)
         except Exception:
             logger.exception("Error handling OctoPrint result callback")
+        processed += 1
     root.after(100, drain_octoprint_results)
 
 # =========================
@@ -964,26 +1041,496 @@ def metric_to_mm_converter(value, metric): # converts metric to mm
     return mm
 
 # =========================
+# CANVAS VIEWPORT + LIVE PATH RENDERING
+# =========================
+# Single source of truth for everything drawn is the machine-coordinate (mm)
+# path -- original_paths / the byte-offset segment index write_gcode() builds.
+# All rendering goes through Viewport.to_px(); nothing scales canvas items or
+# keeps a second, separately-scaled copy of the path for display.
+
+GRID_STEPS_MM = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
+MIN_VIEWPORT_SCALE = 0.05   # px per mm -- furthest zoom out
+MAX_VIEWPORT_SCALE = 60.0   # px per mm -- furthest zoom in
+GRID_COLOR = "#e0e0e0"
+GRID_AXIS_COLOR = "#b0b0b0"
+PLANNED_PATH_COLOR = "#a0a0a0"
+COMPLETED_PATH_COLOR = "#2ecc71"
+HOME_MARKER_COLOR = "#1f6feb"
+HEAD_MARKER_COLOR = "#e74c3c"
+HOME_MARKER_RADIUS_PX = 6
+CROSSHAIR_SIZE_PX = 8
+HEAD_ANIMATION_INTERVAL_MS = 100  # 10Hz
+PAN_REDRAW_MIN_INTERVAL_S = 1.0 / 30  # throttles full redraws during a drag
+
+
+def _pick_grid_spacing_mm(scale, target_px=60):
+    """Picks a 'nice' grid spacing (mm) so on-screen grid lines land roughly
+    target_px apart regardless of zoom level."""
+    for step in GRID_STEPS_MM:
+        if step * scale >= target_px:
+            return step
+    return GRID_STEPS_MM[-1]
+
+
+class Viewport:
+    """Maps machine-space mm coordinates to canvas pixel coordinates. Owns
+    scale (px per mm) and pan (the mm point rendered at the canvas center).
+    The y-axis is flipped so machine +Y renders upward on screen, matching
+    how the physical gantry's Y axis is normally pictured."""
+
+    def __init__(self, canvas_width, canvas_height):
+        self.canvas_width = canvas_width
+        self.canvas_height = canvas_height
+        self.scale = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+
+    def resize(self, canvas_width, canvas_height):
+        self.canvas_width = canvas_width
+        self.canvas_height = canvas_height
+
+    def to_px(self, x_mm, y_mm):
+        px = self.canvas_width / 2 + (x_mm - self.pan_x) * self.scale
+        py = self.canvas_height / 2 - (y_mm - self.pan_y) * self.scale
+        return px, py
+
+    def to_mm(self, px, py):
+        x_mm = (px - self.canvas_width / 2) / self.scale + self.pan_x
+        y_mm = (self.canvas_height / 2 - py) / self.scale + self.pan_y
+        return x_mm, y_mm
+
+    def zoom_at(self, px, py, factor):
+        """Zooms by factor, keeping the mm point currently under (px, py)
+        fixed on screen -- i.e. zoom centered on the cursor."""
+        mx, my = self.to_mm(px, py)
+        new_scale = max(MIN_VIEWPORT_SCALE, min(MAX_VIEWPORT_SCALE, self.scale * factor))
+        if new_scale == self.scale:
+            return
+        self.scale = new_scale
+        self.pan_x = mx - (px - self.canvas_width / 2) / self.scale
+        self.pan_y = my - (self.canvas_height / 2 - py) / self.scale
+
+    def pan_by_px(self, dpx, dpy):
+        self.pan_x -= dpx / self.scale
+        self.pan_y += dpy / self.scale
+
+    def fit(self, bounds, margin_mm=10.0):
+        """bounds = (minx, miny, maxx, maxy) in mm."""
+        minx, miny, maxx, maxy = bounds
+        width_mm = max(maxx - minx, 1e-6) + 2 * margin_mm
+        height_mm = max(maxy - miny, 1e-6) + 2 * margin_mm
+        scale_x = self.canvas_width / width_mm
+        scale_y = self.canvas_height / height_mm
+        self.scale = max(MIN_VIEWPORT_SCALE, min(MAX_VIEWPORT_SCALE, min(scale_x, scale_y)))
+        self.pan_x = (minx + maxx) / 2
+        self.pan_y = (miny + maxy) / 2
+
+    def visible_mm_bounds(self):
+        """(minx, miny, maxx, maxy) mm currently visible on screen."""
+        x0, y0 = self.to_mm(0, self.canvas_height)
+        x1, y1 = self.to_mm(self.canvas_width, 0)
+        return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
+
+class PathViewer:
+    """Owns the live canvas rendering of the planned/completed spray path.
+    Canvas items are created once and then repositioned/recolored in place
+    (canvas.coords()/canvas.itemconfig()) -- nothing is ever wiped with
+    canvas.delete("all"). Zoom/pan/resize/regenerate trigger a full
+    reposition of every item from the Viewport transform; printing-progress
+    updates (mark_progress/animate_tick) touch only the head marker, the
+    current in-progress segment's overlay, and whichever segments just
+    finished -- never a full redraw."""
+
+    def __init__(self, canvas):
+        self.canvas = canvas
+        self.viewport = Viewport(canvas.winfo_reqwidth() or 1, canvas.winfo_reqheight() or 1)
+
+        self._grid_line_ids = []
+        self._home_marker_id = None
+        self._home_label_id = None
+        self._shape_id = None
+        self._shape_item_kind = None
+        self._shape_type = None
+        self._shape_mm_bounds = None
+
+        self._segments = []       # [{'start_xy','end_xy','byte_start','byte_end'}, ...]
+        self._segment_ids = []    # one line item per segment, index-aligned
+        self._completed_up_to = -1
+
+        self._current_segment_idx = None
+        self._current_segment_frac = 0.0
+        self._current_segment_done_id = None
+        self._current_segment_pending_id = None
+
+        self._head_marker_ids = []
+        self._target_head_xy = None
+        self._displayed_head_xy = None
+
+        self._drag_start = None
+        self._last_pan_redraw = 0.0
+
+        canvas.bind("<Configure>", self._on_resize)
+        canvas.bind("<MouseWheel>", self._on_wheel)          # Windows/Mac
+        canvas.bind("<Button-4>", self._on_wheel_linux_up)   # X11 scroll up
+        canvas.bind("<Button-5>", self._on_wheel_linux_down)  # X11 scroll down
+        canvas.bind("<ButtonPress-1>", self._on_drag_start)
+        canvas.bind("<B1-Motion>", self._on_drag_motion)
+        canvas.bind("<ButtonRelease-1>", self._on_drag_end)
+
+    # ---- data in ----
+
+    def set_shape(self, shape_type, mm_bounds):
+        self._shape_type = shape_type
+        self._shape_mm_bounds = mm_bounds
+
+    def set_planned_path(self, segments):
+        """segments: list of {'start_xy', 'end_xy'} dicts in machine-space mm,
+        optionally with 'byte_start'/'byte_end' (present once write_gcode()
+        has run; None for the interactive preview shown before that)."""
+        self._segments = list(segments)
+        self._completed_up_to = -1
+        self._current_segment_idx = None
+        self._current_segment_frac = 0.0
+        self._target_head_xy = None
+        self._displayed_head_xy = None
+        self._rebuild_segment_items()
+
+    def attach_byte_offsets(self, byte_tagged_segments):
+        """Merges byte_start/byte_end into the already-drawn segments from the
+        preview set_planned_path() just built, in place -- no canvas items are
+        touched. write_gcode() writes the exact same geometry set_planned_path()
+        was just called with (just with byte offsets added), so a second full
+        delete+recreate of every segment item is pure waste; that's cheap for a
+        handful of segments but adds up to a real, visible stall on a Pi for the
+        thousands of line segments a dense raster/spiral fill can produce."""
+        if len(byte_tagged_segments) != len(self._segments):
+            # Geometry actually differs from what's currently drawn (e.g. a
+            # multi-pass job, where write_gcode()'s DWELL segments make this
+            # list longer than the pre-write preview's) -- fall back to a full
+            # rebuild rather than mis-align offsets to the wrong segments.
+            # set_planned_path() only creates the new canvas items at (0,0,0,0)
+            # -- redraw_full() is what actually positions them -- so it must
+            # be called here too, or the path silently renders invisible.
+            self.set_planned_path(byte_tagged_segments)
+            self.redraw_full(refit=True)
+            return
+        for seg, tagged in zip(self._segments, byte_tagged_segments):
+            seg["byte_start"] = tagged["byte_start"]
+            seg["byte_end"] = tagged["byte_end"]
+
+    # ---- full redraw (zoom / pan / resize / regenerate only) ----
+
+    def redraw_full(self, refit=False):
+        if refit:
+            bounds = self._current_bounds()
+            if bounds is not None:
+                self.viewport.fit(bounds)
+        self._draw_grid()
+        self._draw_home_marker()
+        self._draw_shape()
+        self._reposition_segment_items()
+        if self._current_segment_idx is not None:
+            self._redraw_current_segment_overlay()
+        head_xy = self._displayed_head_xy or (0.0, 0.0)
+        self._draw_head_marker(*head_xy)
+
+    def fit_view(self):
+        self.redraw_full(refit=True)
+
+    def _current_bounds(self):
+        xs, ys = [0.0], [0.0]  # always include machine home so Fit never excludes it
+        if self._shape_mm_bounds:
+            x0, y0, x1, y1 = self._shape_mm_bounds
+            xs += [x0, x1]
+            ys += [y0, y1]
+        for seg in self._segments:
+            sx, sy = seg["start_xy"]
+            ex, ey = seg["end_xy"]
+            xs += [sx, ex]
+            ys += [sy, ey]
+        if len(xs) <= 1 and len(ys) <= 1:
+            return None
+        return (min(xs), min(ys), max(xs), max(ys))
+
+    def _draw_grid(self):
+        for item_id in self._grid_line_ids:
+            self.canvas.delete(item_id)
+        self._grid_line_ids = []
+        minx, miny, maxx, maxy = self.viewport.visible_mm_bounds()
+        spacing = _pick_grid_spacing_mm(self.viewport.scale)
+
+        x = math.floor(minx / spacing) * spacing
+        while x <= maxx:
+            p0 = self.viewport.to_px(x, miny)
+            p1 = self.viewport.to_px(x, maxy)
+            color = GRID_AXIS_COLOR if abs(x) < 1e-6 else GRID_COLOR
+            self._grid_line_ids.append(self.canvas.create_line(p0[0], p0[1], p1[0], p1[1], fill=color, tags="grid"))
+            x += spacing
+
+        y = math.floor(miny / spacing) * spacing
+        while y <= maxy:
+            p0 = self.viewport.to_px(minx, y)
+            p1 = self.viewport.to_px(maxx, y)
+            color = GRID_AXIS_COLOR if abs(y) < 1e-6 else GRID_COLOR
+            self._grid_line_ids.append(self.canvas.create_line(p0[0], p0[1], p1[0], p1[1], fill=color, tags="grid"))
+            y += spacing
+
+        self.canvas.tag_lower("grid")
+
+    def _draw_home_marker(self):
+        px, py = self.viewport.to_px(0.0, 0.0)
+        r = HOME_MARKER_RADIUS_PX
+        if self._home_marker_id is None:
+            self._home_marker_id = self.canvas.create_oval(
+                px - r, py - r, px + r, py + r, outline=HOME_MARKER_COLOR, width=2, tags="home")
+            self._home_label_id = self.canvas.create_text(
+                px + r + 4, py, text="Home", fill=HOME_MARKER_COLOR, anchor="w", tags="home")
+        else:
+            self.canvas.coords(self._home_marker_id, px - r, py - r, px + r, py + r)
+            self.canvas.coords(self._home_label_id, px + r + 4, py)
+
+    def _draw_shape(self):
+        if self._shape_mm_bounds is None:
+            return
+        x0, y0, x1, y1 = self._shape_mm_bounds
+        wanted_kind = "oval" if self._shape_type == CIRCLE else "polygon"
+        if self._shape_id is not None and self._shape_item_kind != wanted_kind:
+            self.canvas.delete(self._shape_id)
+            self._shape_id = None
+
+        if wanted_kind == "oval":
+            p0 = self.viewport.to_px(x0, y0)
+            p1 = self.viewport.to_px(x1, y1)
+            coords = (min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1]))
+            if self._shape_id is None:
+                self._shape_id = self.canvas.create_oval(*coords, outline="black", tags="shape")
+                self._shape_item_kind = "oval"
+            else:
+                self.canvas.coords(self._shape_id, *coords)
+        else:
+            px_coords = []
+            for cx, cy in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]:
+                px_coords.extend(self.viewport.to_px(cx, cy))
+            if self._shape_id is None:
+                self._shape_id = self.canvas.create_polygon(*px_coords, outline="black", fill="", tags="shape")
+                self._shape_item_kind = "polygon"
+            else:
+                self.canvas.coords(self._shape_id, *px_coords)
+
+    def _rebuild_segment_items(self):
+        # Only happens on set_planned_path (i.e., on regenerate) -- never per
+        # animation frame -- so a full delete+recreate here is fine.
+        for item_id in self._segment_ids:
+            self.canvas.delete(item_id)
+        self._segment_ids = [
+            self.canvas.create_line(0, 0, 0, 0, fill=PLANNED_PATH_COLOR, width=2, tags="planned_segment")
+            for _ in self._segments
+        ]
+        if self._current_segment_done_id is None:
+            self._current_segment_done_id = self.canvas.create_line(
+                0, 0, 0, 0, fill=COMPLETED_PATH_COLOR, width=2, tags="current_segment")
+            self._current_segment_pending_id = self.canvas.create_line(
+                0, 0, 0, 0, fill=PLANNED_PATH_COLOR, width=2, tags="current_segment")
+        self.canvas.tag_raise("current_segment")
+        self.canvas.tag_raise("head_marker")
+
+    def _reposition_segment_items(self):
+        for i, seg in enumerate(self._segments):
+            if i >= len(self._segment_ids):
+                continue
+            p0 = self.viewport.to_px(*seg["start_xy"])
+            p1 = self.viewport.to_px(*seg["end_xy"])
+            self.canvas.coords(self._segment_ids[i], *p0, *p1)
+
+    def _set_segment_color(self, i, color):
+        if 0 <= i < len(self._segment_ids):
+            self.canvas.itemconfig(self._segment_ids[i], fill=color)
+
+    # ---- progress-driven updates (no full redraw) ----
+
+    def set_head_target(self, x_mm, y_mm):
+        """Drives the head marker directly from a known machine position
+        (jogging, homing) rather than from filepos -- used whenever the
+        machine isn't actively running a job."""
+        self._target_head_xy = (x_mm, y_mm)
+
+    def get_head_target(self):
+        """Current interpolated machine-space (x, y) target, or None if
+        nothing has driven it yet. Used to keep the X/Y textual readout in
+        sync with print progress, not just jogging."""
+        return self._target_head_xy
+
+    def _find_segment_index(self, filepos):
+        for i, seg in enumerate(self._segments):
+            byte_end = seg.get("byte_end")
+            if byte_end is not None and filepos < byte_end:
+                return i
+        return (len(self._segments) - 1) if self._segments else None
+
+    def mark_progress(self, filepos):
+        """Called from the OctoPrint progress-poll subscriber while PRINTING.
+        Maps filepos to a segment + fractional position within it, recolors any segments
+        that finished since the last call, and updates the target the head
+        marker animates toward."""
+        if filepos is None or not self._segments:
+            return
+        idx = self._find_segment_index(filepos)
+        if idx is None:
+            return
+
+        if idx > self._completed_up_to:
+            for i in range(self._completed_up_to + 1, idx):
+                self._set_segment_color(i, COMPLETED_PATH_COLOR)
+            self._completed_up_to = idx - 1
+
+        seg = self._segments[idx]
+        byte_start, byte_end = seg.get("byte_start"), seg.get("byte_end")
+        if byte_start is None or byte_end is None or byte_end <= byte_start:
+            frac = 0.0
+        else:
+            frac = max(0.0, min(1.0, (filepos - byte_start) / (byte_end - byte_start)))
+
+        sx, sy = seg["start_xy"]
+        ex, ey = seg["end_xy"]
+        self._target_head_xy = (sx + (ex - sx) * frac, sy + (ey - sy) * frac)
+        self._current_segment_idx = idx
+        self._current_segment_frac = frac
+        self._redraw_current_segment_overlay()
+
+    def _redraw_current_segment_overlay(self):
+        idx = self._current_segment_idx
+        if idx is None or idx >= len(self._segments):
+            return
+        seg = self._segments[idx]
+        sx, sy = seg["start_xy"]
+        ex, ey = seg["end_xy"]
+        frac = self._current_segment_frac
+        mx, my = sx + (ex - sx) * frac, sy + (ey - sy) * frac
+        p0 = self.viewport.to_px(sx, sy)
+        pm = self.viewport.to_px(mx, my)
+        p1 = self.viewport.to_px(ex, ey)
+        self.canvas.coords(self._current_segment_done_id, *p0, *pm)
+        self.canvas.coords(self._current_segment_pending_id, *pm, *p1)
+
+    def animate_tick(self):
+        """Called at ~10Hz. Smoothly eases the displayed head position toward
+        the last polled target instead of snapping, so the marker doesn't
+        visibly jump on every ~2Hz filepos poll. Note: OctoPrint feeds
+        Marlin's motion planner a few moves ahead of what's physically
+        executing, so this marker -- driven off filepos, i.e. bytes streamed
+        -- inherently slightly leads the real physical head position."""
+        if self._target_head_xy is None:
+            return
+        if self._displayed_head_xy is None:
+            self._displayed_head_xy = self._target_head_xy
+        tx, ty = self._target_head_xy
+        dx, dy = self._displayed_head_xy
+        smoothing = 0.55  # bumped up from 0.4 to track the now-2Hz (was 1Hz) target updates more closely
+        self._displayed_head_xy = (dx + (tx - dx) * smoothing, dy + (ty - dy) * smoothing)
+        self._draw_head_marker(*self._displayed_head_xy)
+
+    def _draw_head_marker(self, x_mm, y_mm):
+        px, py = self.viewport.to_px(x_mm, y_mm)
+        s = CROSSHAIR_SIZE_PX
+        if not self._head_marker_ids:
+            h_line = self.canvas.create_line(px - s, py, px + s, py, fill=HEAD_MARKER_COLOR, width=2, tags="head_marker")
+            v_line = self.canvas.create_line(px, py - s, px, py + s, fill=HEAD_MARKER_COLOR, width=2, tags="head_marker")
+            circle = self.canvas.create_oval(px - s / 2, py - s / 2, px + s / 2, py + s / 2,
+                                              outline=HEAD_MARKER_COLOR, width=2, tags="head_marker")
+            self._head_marker_ids = [h_line, v_line, circle]
+        else:
+            h_line, v_line, circle = self._head_marker_ids
+            self.canvas.coords(h_line, px - s, py, px + s, py)
+            self.canvas.coords(v_line, px, py - s, px, py + s)
+            self.canvas.coords(circle, px - s / 2, py - s / 2, px + s / 2, py + s / 2)
+
+    # ---- mouse / resize handlers ----
+
+    def _on_resize(self, event):
+        if event.width <= 1 or event.height <= 1:
+            return
+        if event.width == self.viewport.canvas_width and event.height == self.viewport.canvas_height:
+            return  # spurious Configure (e.g. a tab switch remapping the same-sized canvas) -- nothing changed
+        self.viewport.resize(event.width, event.height)
+        self.redraw_full()
+
+    def _on_wheel(self, event):
+        factor = 1.15 if event.delta > 0 else (1 / 1.15)
+        self.viewport.zoom_at(event.x, event.y, factor)
+        self.redraw_full()
+
+    def _on_wheel_linux_up(self, event):
+        self.viewport.zoom_at(event.x, event.y, 1.15)
+        self.redraw_full()
+
+    def _on_wheel_linux_down(self, event):
+        self.viewport.zoom_at(event.x, event.y, 1 / 1.15)
+        self.redraw_full()
+
+    def _on_drag_start(self, event):
+        self._drag_start = (event.x, event.y)
+
+    def _on_drag_motion(self, event):
+        if self._drag_start is None:
+            return
+        dx = event.x - self._drag_start[0]
+        dy = event.y - self._drag_start[1]
+        self._drag_start = (event.x, event.y)
+        self.viewport.pan_by_px(dx, dy)
+        now = time.time()
+        if now - self._last_pan_redraw >= PAN_REDRAW_MIN_INTERVAL_S:
+            self._last_pan_redraw = now
+            self.redraw_full()
+
+    def _on_drag_end(self, event):
+        self._drag_start = None
+        self.redraw_full()  # ensure the final pan position is always rendered
+
+
+def _segments_from_paths(paths):
+    """Builds simple {'start_xy','end_xy'} segments (no byte offsets) for the
+    interactive canvas preview shown as soon as a shape/path is picked --
+    before write_gcode() has run and can attach real byte offsets."""
+    segments = []
+    for path in paths:
+        if path == "DWELL":
+            continue
+        prev_xy = path[0]
+        for xy in path:
+            segments.append({"start_xy": prev_xy, "end_xy": xy, "byte_start": None, "byte_end": None})
+            prev_xy = xy
+    return segments
+
+
+_path_segment_index = []  # rebuilt by write_gcode() each time it runs; byte offsets + mm coords
+
+# =========================
 # G-CODE WRITER
 # =========================
-def write_gcode(filename, paths):
-    x_start, y_start, z_start = [80, 98, 0]  #work home coordinates
-    #checks for specified servo(needle) height
+def get_servo_angle():
+    """Parses/validates the servo angle textbox, defaulting to 0 on any bad
+    input. Shared by write_gcode() and the run-record snapshot so both agree
+    on the actual validated value used for a job."""
     try:
         user_input_angle = servoDegreetb.get()
-        if not user_input_angle: # If the textbox is empty
-            servo_angle = 0
-        else:
-            if int(user_input_angle) >= 0 and int(user_input_angle) <= 270:
-                servo_angle = int(user_input_angle)
-            else:
-                servo_angle = 0
-                logger.warning("Invalid servo angle, defaulting to 0.")
+        if not user_input_angle:  # If the textbox is empty
+            return 0
+        if 0 <= int(user_input_angle) <= 270:
+            return int(user_input_angle)
+        logger.warning("Invalid servo angle, defaulting to 0.")
+        return 0
     except (ValueError, NameError):
         # If the input isn't a number or the textbox isn't found
-        servo_angle = 0
         logger.warning("Invalid or missing servo angle, defaulting to 0.")
-    
+        return 0
+
+
+def write_gcode(filename, paths):
+    global _path_segment_index
+    x_start, y_start, z_start = [80, 98, 0]  #work home coordinates
+    servo_angle = get_servo_angle()
+
 
     #checks for specified z height
     # try:
@@ -1004,7 +1551,8 @@ def write_gcode(filename, paths):
     z_start = 0
     # ~ xnew = x_start - (z_start*math.tan(math.radians(BRUSH_ANGLE)))  #dynamic homing with zheight
     xnew = x_start    #comment out if you using line above ^
-    
+
+    _path_segment_index = []  # rebuilt below with real byte offsets, for the live head-position marker
 
     with open(filename, "w") as f:
         f.write("G21\n")      # mm
@@ -1021,21 +1569,61 @@ def write_gcode(filename, paths):
 
         E=0 #needed for extrusion. octoprint is for 3d printers so if extrusion isn't mentioned, it thinks that nothing is happening
 
-        for path in paths:    
+        # Continuous mode: hold the servo at the spray angle for the whole job
+        # instead of dropping to 0 and back up between every line -- only a
+        # DWELL (the deliberate pause between full passes) still parks it at
+        # 0. servo_engaged tracks whether continuous mode has turned it on
+        # yet -- it only engages *after* the transit move to a line's actual
+        # start (never while still travelling there), so the head never
+        # sprays into open air on the way to the first line or the first
+        # line after a DWELL.
+        #
+        # M400 ("Finish Moves") is written before every M280: M280 is not a
+        # queued motion command, so without it Marlin can process M280 as
+        # soon as it's next in the serial stream -- while the *previous* G0/G1
+        # is still just sitting in the look-ahead planner buffer, not yet
+        # physically complete. M400 blocks until the planner buffer is
+        # actually empty, so the servo only ever moves once the head has
+        # truly arrived.
+        continuous_servo = CONTINUOUS_SERVO_VAR.get()
+        servo_engaged = False
+        last_xy = (0.0, 0.0)  # tracks head position in machine-space mm (origin = work home) for the DWELL segment below
+
+        for path in paths:
             print("path: ",path)
             if path == "DWELL":
+                logger.info("Pass complete; parking at origin and cooling down for 5s before the next pass.")
+                f.write("M400\n")
                 f.write("M280 P0 S0\n") # Spray OFF
+                byte_start = f.tell()
                 f.write("G0 X0 Y0\n") # 1. Park the nozzle at origin to avoid heat
+                byte_end = f.tell()
+                _path_segment_index.append({
+                    "start_xy": last_xy, "end_xy": (0.0, 0.0),
+                    "byte_start": byte_start, "byte_end": byte_end,
+                })
+                last_xy = (0.0, 0.0)
                 f.write("G4 S5\n")    # 2. Dwell for 5 seconds
-                continue               # 3. Move to the next pass (45 degrees)    
+                servo_engaged = False  # continuous mode re-engages after the next transit move
+                continue               # 3. Move to the next pass (45 degrees)
             x0, y0 = path[0]
             # x_end, y_end = path[-1]
 
             f.write(f"G0 X{x0:.2f} Y{y0:.2f}\n")
 
-            # Spray OFF
-            f.write("M280 P0 S0\n")
-            f.write("G4 P250\n")  #Dwell 250ms for servo to move
+            if continuous_servo:
+                if not servo_engaged:
+                    f.write("M400\n")
+                    f.write(f"M280 P0 S{servo_angle}\n")
+                    f.write("G4 P250\n")  #Dwell 250ms for servo to move
+                    servo_engaged = True
+                # else: already on from a previous line -- stays engaged, no toggle
+            else:
+                # Spray ON -- engage before drawing the line, so spraying
+                # actually happens while the head is moving along it
+                f.write("M400\n")
+                f.write(f"M280 P0 S{servo_angle}\n")
+                f.write("G4 P250\n")  #Dwell 250ms for servo to move
 
             # # used for servo jitter to prevent clogging
             # step_size = 5.0 #5 mm
@@ -1052,15 +1640,29 @@ def write_gcode(filename, paths):
             #     f.write(f"G1 X{x:.2f} Y{y:.2f} E{E} F{FEEDRATE}\n")
 
             #     servo_clogging_angle *= -1
-            
+
+            prev_xy = (x0, y0)
             for x, y in path:
                 E+=1
+                byte_start = f.tell()
                 f.write(f"G1 X{x:.2f} Y{y:.2f} E{E} F{FEEDRATE}\n")
+                byte_end = f.tell()
+                _path_segment_index.append({
+                    "start_xy": prev_xy, "end_xy": (x, y),
+                    "byte_start": byte_start, "byte_end": byte_end,
+                })
+                prev_xy = (x, y)
 
-            # Spray ON
-            f.write(f"M280 P0 S{servo_angle}\n")
-            f.write("G4 P250\n")  #Dwell 250ms for servo to move
-            
+            last_xy = prev_xy
+
+            if not continuous_servo:
+                # Spray OFF -- disengage after the line is done, before
+                # transiting (in the air) to the next line's start
+                f.write("M400\n")
+                f.write("M280 P0 S0\n")
+                f.write("G4 P250\n")  #Dwell 250ms for servo to move
+
+        f.write("M400\n")
         f.write("M280 P0 S0\n")
         f.write("G4 P250\n")  #Dwell 250ms for servo to move
 
@@ -1182,7 +1784,7 @@ def update_gui_coordinates():
     x_coord_str.set(f"X: {CURRENT_X:.1f} mm")
     y_coord_str.set(f"Y: {CURRENT_Y:.1f} mm")
     z_coord_str.set(f"Z: {CURRENT_Z:.1f} mm")
-    
+
     # Refresh every 250 milliseconds
     root.after(500, update_gui_coordinates)
 
@@ -1197,6 +1799,7 @@ def jog_machine(event):
         # coordinate is untouched, since CURRENT_X/Y already reflects real position.
         WORK_HOME_X = CURRENT_X
         WORK_HOME_Y = CURRENT_Y
+        _save_work_home(WORK_HOME_X, WORK_HOME_Y)  # persists across restarts until explicitly set again
         logger.info(f"Work home updated to X={WORK_HOME_X:.1f} Y={WORK_HOME_Y:.1f}")
         return
     elif event=="HOME":
@@ -1204,15 +1807,17 @@ def jog_machine(event):
         CURRENT_X = 0.0
         CURRENT_Y = 0.0
     elif event[-1] == "-":
-        commands=["G21", "G91", f"G0 {event}{displacement[:-2]}", "G90"]
+        commands=["G21", "G91", f"G0 {event}{displacement[:-2]} F{JOG_FEEDRATE}", "G90"]
         if event[0]=="X": CURRENT_X -= float(displacement[:-2])
         elif event[0]=="Z": CURRENT_Z -= float(displacement[:-2])
         else: CURRENT_Y -= float(displacement[:-2])
     else:
-        commands=["G21", "G91", f"G0 {event[:-1]}{displacement[:-2]}", "G90"]
+        commands=["G21", "G91", f"G0 {event[:-1]}{displacement[:-2]} F{JOG_FEEDRATE}", "G90"]
         if event[0]=="X": CURRENT_X += float(displacement[:-2])
         elif event[0]=="Z": CURRENT_Z += float(displacement[:-2])
         else: CURRENT_Y += float(displacement[:-2])
+
+    path_viewer.set_head_target(CURRENT_X, CURRENT_Y)
 
     print(CURRENT_X, CURRENT_Y)
 
@@ -1226,6 +1831,21 @@ def jog_machine(event):
         logger.error(f"Failed to connect to OctoPrint / move machine: {exc}")
 
     octoprint_client.send_commands(commands, on_success=_on_success, on_error=_on_error)
+
+def set_jog_speed():
+    global JOG_FEEDRATE
+    value = jog_speed_tb.get()
+    if value == "":
+        return  # if nothing entered use current JOG_FEEDRATE
+    try:
+        f = int(value)
+        if f > 0:
+            JOG_FEEDRATE = f
+            logger.info(f"Jog speed set to: {JOG_FEEDRATE} mm/min")
+        else:
+            mb.showwarning("Warning!!", "Jog speed must be a positive integer")
+    except ValueError:
+        mb.showwarning("Warning!!", "Please enter a whole number for jog speed")
 
 def is_integer(s):
     try:
@@ -1360,83 +1980,32 @@ def get_length():
 
 def shape_clicked(event): #executed when shape from listbox is selected
     global shape_to_draw
-    global shape_original_coords  # these are the coordinates before moving the shape on the canvas
-    
+
     #### check whether textbox has an input or not ###
     shape = lb.get() #gets the text value of the selected shape
     if shape=="--":
         shape = RECTANGLE
         logger.info("No shape selected. Using rectangle as the default")
 
-    canvas.delete("all") # delete previous drawing
-
-    # Finding center of canvas
-    canvas_center_x = CANVAS_W // 2   
-    canvas_center_y = CANVAS_H // 2
-
     shape_width = get_width()
     shape_height = get_length()
-    # logger.debug(f"Width input is a float?: {is_float(width)}, Length input is a float?: {is_float(length)}")
-
-    # if width == "" or length == "" or not is_float(width) or not is_float(length):
-    #     logger.info("Using default value of 5W x 5L")
-    #     width = 5
-    #     length = 5
-
-    metric = metric_option.get()
-    # logger.debug(f"Using metric: {metric}")
-    # if metric == "Option 1": 
-    #     logger.warning("Please select a metric")
-    #     mb.showwarning("Warning!!", "Please select a metric")
-    #     return
-    # shape_width = metric_to_mm_converter(width, metric)
-    # shape_height = metric_to_mm_converter(length, metric)
     logger.info(f"Shape Dimensions = {shape_width}W x {shape_height}L.")
-    # print(f"type: {type(shape_width)}, {type(shape_height)}")
 
-    # Depending on shape selected, the canvas will display the shape
-    if shape == RECTANGLE:
-        shape_to_draw = canvas.create_rectangle(0, 
-                                                0, 
-                                                shape_width, 
-                                                shape_height, 
-                                                outline="black") #for testing in cm; multiply by 10 for cm->mm
-    elif shape == CIRCLE:
-        shape_to_draw = canvas.create_oval(0, 
-                                           0, 
-                                           shape_width, 
-                                           shape_height, 
-                                           outline="black")  #for testing in cm; multiply by 10 for cm->mm
-    elif shape == "Oval":
-        pass
-    
-    shape_original_coords = canvas.coords(shape_to_draw)  #stores the coordinates of the shape before it's moved on the canvas
-    print(shape_original_coords)
+    shape_to_draw = shape  # sentinel marking "a shape has been selected"; real geometry is built in path_clicked()
 
-    # scales the shape to fit into the gui canvas
-    scale_factor = min((CANVAS_W * 0.8) / shape_width, 
-                       (CANVAS_H * 0.8) / shape_height)
-    print(scale_factor)
-    print((CANVAS_W * 0.8) / metric_to_mm_converter(shape_width, metric), 
-                       (CANVAS_H * 0.8) / metric_to_mm_converter(shape_height, metric))
-    canvas.scale(shape_to_draw, 0, 0, scale_factor, scale_factor)
+    if path_lb.get() != "--":
+        # A path type is already picked (re-selecting the shape, or changing
+        # dimensions and re-picking it) -- regenerate the path immediately
+        # against the new shape/dimensions instead of leaving the canvas
+        # showing a stale or blank preview until the path dropdown is
+        # clicked again.
+        path_clicked()
+    else:
+        path_viewer.set_shape(shape, (0.0, 0.0, shape_width, shape_height))
+        path_viewer.set_planned_path([])  # nothing to show yet -- no path type picked
+        path_viewer.redraw_full(refit=True)
 
-    x1, y1, x2, y2 = canvas.bbox(shape_to_draw)
-
-    #Finding center of the shape
-    shape_center_x = (x1 + x2) / 2
-    shape_center_y = (y1 + y2) / 2
-
-    offset_x = canvas_center_x - shape_center_x
-    offset_y = canvas_center_y - shape_center_y
-
-    # moves the shape to the center of the canvas
-    canvas.move("all", 
-                offset_x, 
-                offset_y
-            )
-
-    logger.debug(f"Shape ID: {shape_to_draw}")
+    logger.debug(f"Shape selected: {shape}")
 
     return shape_to_draw
 
@@ -1445,41 +2014,34 @@ def path_clicked(event=None): #executed when path from listbox is selected
     global original_paths
     global NUM_PASSES
     #checks that a shape is selected first
-    if shape_to_draw==None:  
+    if shape_to_draw is None:
         mb.showwarning("Warning!!", "Please select a shape")
         return
-    
+
     path_selected = path_lb.get() #curselection outputs a tuple of ints; takes the first element
     # path_selected = path_lb.get(selected_path) # gets the text associated with element
     logger.debug(f"Selected Path: {path_selected}")
 
-    coords = canvas.coords(shape_to_draw) #gets coordinates of the drawn shape on the canvas
-    x0, y0, x1, y1 = coords
-    x_0, y_0, x_1, y_1 = shape_original_coords 
+    shape_width = get_width()
+    shape_height = get_length()
 
-    #checks the shape that the user has selected
+    #checks the shape that the user has selected; polygon is built directly in
+    #real machine-space mm (origin at 0,0), so no canvas pixel roundtrip is needed
     selected_shape = lb.get()
+    if selected_shape == "--":
+        selected_shape = RECTANGLE
+
     if selected_shape == RECTANGLE:
-        poly = Polygon([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])  #creates polygon object; necessary for shapely library; used for displaying in tkinter
-        original_poly = Polygon([(x_0, y_0), (x_1, y_0), (x_1, y_1), (x_0, y_1)])  #used for accurate coordinates in Candle
-
+        original_poly = Polygon([(0, 0), (shape_width, 0), (shape_width, shape_height), (0, shape_height)])
     elif selected_shape == CIRCLE:
-        cx = (x0 + x1) / 2
-        cy = (y0 + y1) / 2
-        r = (x1 - x0) / 2
-        poly = Point(cx, cy).buffer(r)  #buffer = radius; creates object necessary for shapely library; used for displaying in tkinter
-
-        c_x = (x_0 + x_1) / 2
-        c_y = (y_0 + y_1) / 2
-        r = (x_1 - x_0) / 2
-        original_poly = Point(c_x, c_y).buffer(r) #used for accurate coordinates in Candle
+        cx, cy = shape_width / 2, shape_height / 2
+        r = shape_width / 2
+        original_poly = Point(cx, cy).buffer(r)
 
     numofpasses= NUM_PASSES
     original_paths = []
 
-    # generates gcode depending on selected path
-    # the paths variable is used to display the paths in gui/canvas; coordinates are offseted to position shape in the middle of the gui
-    # the original paths variable is used to get accurate coordinates in Candle; coordinates start from the origin (0,0)
+    # generates gcode depending on selected path; coordinates start from the origin (0,0)
     if path_selected == SPIRAL:
         base = spiral_paths(original_poly, SPRAYER_WIDTH)
         for i in range(numofpasses):
@@ -1487,7 +2049,6 @@ def path_clicked(event=None): #executed when path from listbox is selected
 
             if i < numofpasses - 1:
                 original_paths.append("DWELL")
-        visual_path = spiral_paths(poly, SPRAYER_WIDTH*10)
         print(original_paths)
         path_file = "spiral.gcode"
         print("spiral path generated")
@@ -1498,7 +2059,6 @@ def path_clicked(event=None): #executed when path from listbox is selected
 
             if i < numofpasses - 1:
                 original_paths.append("DWELL")
-        visual_path = raster_paths(poly, SPRAYER_WIDTH*10)
         print(original_paths)
         path_file = "raster.gcode"
         print("raster path generated")
@@ -1509,7 +2069,6 @@ def path_clicked(event=None): #executed when path from listbox is selected
 
             if i < numofpasses - 1:
                 original_paths.append("DWELL")
-        visual_path = crosshatch_paths(poly, SPRAYER_WIDTH*10)
         print(original_paths)
         path_file = "crosshatch.gcode"
         print("crosshatch path generated")
@@ -1520,80 +2079,73 @@ def path_clicked(event=None): #executed when path from listbox is selected
 
             if i < numofpasses - 1:
                 original_paths.append("DWELL")
-        visual_path = angled_crosshatch_paths(poly, SPRAYER_WIDTH*10)
         path_file = "angledcrosshatch.gcode"
         print("angled crosshatch path generated")
-    elif path_selected == ISOTROPIC: 
+    elif path_selected == ISOTROPIC:
         base = isotropic_paths(original_poly, SPRAYER_WIDTH)
         for i in range(numofpasses):
             original_paths.extend(base)
 
             if i < numofpasses - 1:
                 original_paths.append("DWELL")
-        visual_path = isotropic_paths(poly, SPRAYER_WIDTH*10)
         path_file = "isotropic.gcode"
         print("isotropic path generated")
     elif path_selected == OFFSET_RASTER:
         original_paths = offset_raster_path(original_poly, SPRAYER_WIDTH, numofpasses)
-        visual_path = raster_paths(poly, SPRAYER_WIDTH*10)
         print(original_paths)
         path_file = "offset.gcode"
         print("offset raster path generated")
-    
-    # Displays selected paths on the canvas
-    canvas.delete("path_lines") #deletes previously traced path
-    for path in visual_path:
-        if path == "DWELL":
-            continue
-        canvas.create_line(path, fill="blue", tags="path_lines")
+
+    # Live mm-space preview: shape outline + planned path + head marker.
+    # Byte offsets get attached once write_gcode() actually runs (see finish()/regenerate_if_stale()).
+    path_viewer.set_shape(selected_shape, original_poly.bounds)
+    path_viewer.set_planned_path(_segments_from_paths(original_paths))
+    path_viewer.redraw_full(refit=True)
 
 
 # =========================
 # SETUP  & SHUTDOWN
 # =========================
 def background_setup(): # connects to arduino and connects printer to octoprint
-    # OPEN arduino connection once at the start
-    try:
-        ser = serial.Serial(ARDUINO_PORT, 250000)
-        logger.info("Successfully  connected to Servo")
-        time.sleep(2) # Wait for the reboot
-    except:
-        logger.error("Could not connect to arduino. Check the port name!")
+    """Fires off the startup servo connection, printer connect, and homing
+    move -- all non-blocking, so the window can appear and become interactive
+    immediately instead of waiting out the 2s servo-reboot sleep plus two
+    network round-trips before Tk even starts. The servo connection runs on
+    its own throwaway thread (it's just a hardware-reboot wait, nothing here
+    needs its result); the printer connect and homing move go through the
+    same async octoprint_client/worker-thread path as everything else, home
+    only being sent once connect actually succeeds."""
+    def _connect_servo():
+        try:
+            ser = serial.Serial(ARDUINO_PORT, 250000)
+            logger.info("Successfully  connected to Servo")
+            time.sleep(2)  # Wait for the reboot
+            ser.close()
+        except Exception:
+            logger.error("Could not connect to arduino. Check the port name!")
 
-    headers = {
-        "X-Api-Key": API_KEY,
-        "Content-Type": "application/json"
-    }
+    threading.Thread(target=_connect_servo, daemon=True).start()
 
-    payload = {
-        "command": "connect",
-        "printer_profile": "_default",
-        "save": True,
-        "autoconnect": True 
-        }
-
-    try:  # connect to printer after creating the server
-        response = requests.post(f"{OCTOPRINT_URL}/api/connection", headers=headers, json=payload)
-        if response.status_code == 204:
-            logger.info("Successfully connected to printer")
-        else:
-            logger.warning("Printer was not connected")
-    except Exception as e:
-        logger.error(f"Failed to connect to OctoPrint/printer: {e}")
-
-
-    payload = {"commands": ["G28 X Y"]}
-    try:
-        response = requests.post(f"{OCTOPRINT_URL}api/printer/command", headers=headers, json=payload)
+    def _on_home_success(response):
         if response.status_code == 204:
             logger.info("Successfully sent jog command to OctoPrint!")
         else:
             logger.error(f"Error: {response.status_code} - {response.text}")
-    except Exception as e:
-        logger.error(f"Failed to connect to OctoPrint / move machine: {e}")
 
-    
-    # update_gui_coordinates()
+    def _on_home_error(exc):
+        logger.error(f"Failed to connect to OctoPrint / move machine: {exc}")
+
+    def _on_connect_success(response):
+        if response.status_code == 204:
+            logger.info("Successfully connected to printer")
+        else:
+            logger.warning("Printer was not connected")
+        octoprint_client.send_commands(["G28 X Y"], on_success=_on_home_success, on_error=_on_home_error)
+
+    def _on_connect_error(exc):
+        logger.error(f"Failed to connect to OctoPrint/printer: {exc}")
+
+    octoprint_client.connect_printer(port=ARDUINO_PORT, on_success=_on_connect_success, on_error=_on_connect_error)
     
 def on_closing():
     global ser
@@ -1614,6 +2166,7 @@ def finish(): # Runs when the finish shape button is clicked
     print(path_file)
     path_clicked()
     write_gcode(path_file, original_paths)
+    path_viewer.attach_byte_offsets(_path_segment_index)  # same geometry path_clicked() just drew; only offsets are new
     _last_generated_params = _current_gen_snapshot()
     # CURRENT_X = 0.0
     # CURRENT_Y = 0.0
@@ -1631,7 +2184,7 @@ def _current_gen_snapshot():
     return (
         lb.get(), path_lb.get(), width_tb.get(), length_tb.get(), metric_option.get(),
         SPRAYER_WIDTH, OVERRUN, NUM_PASSES, FEEDRATE, servoDegreetb.get(),
-        WORK_HOME_X, WORK_HOME_Y,
+        WORK_HOME_X, WORK_HOME_Y, CONTINUOUS_SERVO_VAR.get(),
     )
 
 def regenerate_if_stale():
@@ -1648,6 +2201,7 @@ def regenerate_if_stale():
         if path_file == "":
             return  # path_clicked() already warned (e.g. no path type selected)
         write_gcode(path_file, original_paths)
+        path_viewer.attach_byte_offsets(_path_segment_index)  # same geometry path_clicked() just drew; only offsets are new
         _last_generated_params = snapshot
         logger.info("Regenerated G-code for the current parameters.")
     else:
@@ -1685,12 +2239,15 @@ def start_print():
     full_path = f"/home/ucei/Documents/UCEI/{path_file}"
 
     def _on_start_success(response):
-        global _run_active, _close_requested, _run_evidence
+        global _run_active, _close_requested, _run_evidence, _current_run_record
         if response.status_code == 204:
             _run_active = True
             _close_requested = False
             _run_evidence = _fresh_run_evidence()
+            _current_run_record = _snapshot_run_record()
             logger.info("Print job started.")
+            logger.info(f"[Run Log] Run started: shape={_current_run_record.shape} "
+                        f"path={_current_run_record.path_type} gcode={_current_run_record.gcode_filename}")
         else:
             logger.error(f"Start job failed: {response.status_code} - {response.text}")
 
@@ -1738,6 +2295,72 @@ def stop_print():
                           # close the run even if the cancel POST itself failed
 
     octoprint_client.cancel_job(on_success=_on_cancel_success, on_error=_on_cancel_error)
+
+def pause_print():
+    """OctoPrint's 'pause' command only stops *sending further lines* -- it
+    doesn't interrupt whatever's already been sent and queued in Marlin's
+    motion planner, so the head keeps moving through however many already-
+    buffered moves are in flight before it visibly stops (this can take many
+    seconds). M410 (Marlin's quickstop) is sent right after, to flush that
+    buffer and force an immediate physical stop instead of waiting it out.
+    Trade-off: quickstop can leave the head a little short of wherever the
+    aborted move was headed, so position may be off by a small amount on
+    resume -- acceptable for a spray job, but worth knowing if you see a
+    slight offset after resuming."""
+    def _on_servo_zero(response):
+        if response.status_code != 204:
+            logger.error(f"Failed to zero servo on pause: {response.status_code} - {response.text}")
+
+    def _on_servo_zero_error(exc):
+        logger.error(f"Failed to zero servo on pause: {exc}")
+
+    def _on_quickstop(response):
+        if response.status_code != 204:
+            logger.error(f"Quickstop (M410) failed: {response.status_code} - {response.text}")
+        octoprint_client.send_commands(["M280 P0 S0"], on_success=_on_servo_zero, on_error=_on_servo_zero_error)
+
+    def _on_quickstop_error(exc):
+        logger.error(f"Quickstop (M410) failed: {exc}")
+        octoprint_client.send_commands(["M280 P0 S0"], on_success=_on_servo_zero, on_error=_on_servo_zero_error)
+
+    def _on_success(response):
+        if response.status_code == 204:
+            logger.info("Print paused; flushing queued motion so it stops immediately.")
+            octoprint_client.send_commands(["M410"], on_success=_on_quickstop, on_error=_on_quickstop_error)
+        else:
+            logger.error(f"Pause failed: {response.status_code} - {response.text}")
+
+    def _on_error(exc):
+        logger.error(f"Failed to pause print: {exc}")
+
+    octoprint_client.pause_job(action="pause", on_success=_on_success, on_error=_on_error)
+
+def resume_print():
+    """Restores the servo to the angle this run was actually using (the
+    RunRecord snapshotted when the print started, falling back to whatever's
+    in the textbox if that's somehow unavailable) before telling OctoPrint to
+    resume -- pause_print() just zeroed it, and it must be back in position
+    before motion (and spraying) continues."""
+    def _on_success(response):
+        if response.status_code == 204:
+            logger.info("Print resumed.")
+        else:
+            logger.error(f"Resume failed: {response.status_code} - {response.text}")
+
+    def _on_error(exc):
+        logger.error(f"Failed to resume print: {exc}")
+
+    def _on_servo_restored(response):
+        if response.status_code != 204:
+            logger.error(f"Failed to restore servo angle before resume: {response.status_code} - {response.text}")
+        octoprint_client.pause_job(action="resume", on_success=_on_success, on_error=_on_error)
+
+    def _on_servo_restore_error(exc):
+        logger.error(f"Failed to restore servo angle before resume: {exc}")
+        octoprint_client.pause_job(action="resume", on_success=_on_success, on_error=_on_error)
+
+    angle = _current_run_record.servo_angle if _current_run_record is not None else get_servo_angle()
+    octoprint_client.send_commands([f"M280 P0 S{angle}"], on_success=_on_servo_restored, on_error=_on_servo_restore_error)
 
 def emergency_stop():
     """E-STOP: the UI flip to ESTOPPED is synchronous on press -- that part
@@ -1872,6 +2495,250 @@ def reset_and_reconnect():
     octoprint_client.disconnect_printer(on_success=_after_disconnect, on_error=_after_disconnect_error)
 
 
+# =========================
+# RUN LOGGING (CSV history)
+# =========================
+# Every completed/stopped print run is recorded as its own single-row CSV
+# file under SPRAY_LOG_DIR/<YYYY-MM-DD>/<HH-MM-SS>.csv. A RunRecord is
+# snapshotted from the validated globals (not raw textbox strings) the moment
+# a print job actually starts, then completed and written out the moment
+# request_close()'s classifier decides why the run ended -- see
+# subscribe_run_finished() above. Editing a run afterwards (comments, or any
+# field via the GUI's run-detail dialog) rewrites that run's file in place.
+
+@dataclass
+class RunRecord:
+    timestamp_start: str = ""
+    shape: str = ""
+    width_mm: float = 0.0
+    length_mm: float = 0.0
+    units_as_entered: str = ""
+    path_type: str = ""
+    sprayer_width_mm: float = 0.0
+    feedrate: int = 0
+    overrun_mm: float = 0.0
+    num_passes: int = 0
+    servo_angle: int = 0
+    continuous_servo: bool = False
+    gcode_filename: str = ""
+    timestamp_end: str = ""
+    duration_s: float = 0.0
+    stop_reason: str = ""
+    comments: str = ""
+
+
+RUN_LOG_CSV_FIELDS = [f.name for f in fields(RunRecord)]
+
+
+def _resolve_spray_log_dir():
+    """~/Desktop/SprayLogs, falling back to ~/SprayLogs if the user has no
+    Desktop directory. Creates whichever one is chosen. Each calendar day's
+    runs live in their own subfolder under here (see _run_log_path_for)."""
+    desktop = os.path.expanduser("~/Desktop")
+    base = os.path.join(desktop, "SprayLogs") if os.path.isdir(desktop) else os.path.expanduser("~/SprayLogs")
+    os.makedirs(base, exist_ok=True)
+    return base
+
+
+SPRAY_LOG_DIR = _resolve_spray_log_dir()
+
+
+def _run_log_path_for(dt):
+    """One CSV file per run: SprayLogs/<YYYY-MM-DD>/<HH-MM-SS>.csv. Creates
+    the day folder if this is the first run logged that day."""
+    day_dir = os.path.join(SPRAY_LOG_DIR, dt.strftime("%Y-%m-%d"))
+    os.makedirs(day_dir, exist_ok=True)
+    return os.path.join(day_dir, dt.strftime("%H-%M-%S") + ".csv")
+
+
+def append_run_record(record):
+    """Writes record to its own new file (header + one row), returning the
+    path written to."""
+    dt = datetime.fromisoformat(record.timestamp_start)
+    path = _run_log_path_for(dt)
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=RUN_LOG_CSV_FIELDS)
+        writer.writeheader()
+        writer.writerow(asdict(record))
+    return path
+
+
+def write_run_record_row(filepath, row):
+    """Overwrites an existing per-run file with an edited row dict (same
+    file, same single-row-plus-header shape) -- used by GUI edits."""
+    with open(filepath, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=RUN_LOG_CSV_FIELDS)
+        writer.writeheader()
+        writer.writerow(row)
+
+
+def read_run_records():
+    """Returns [(filepath, row_dict), ...] across every day folder under
+    SPRAY_LOG_DIR, oldest first (day folders sort chronologically by name,
+    and so do the HH-MM-SS filenames within each)."""
+    records = []
+    if not os.path.isdir(SPRAY_LOG_DIR):
+        return records
+    for day_name in sorted(os.listdir(SPRAY_LOG_DIR)):
+        day_path = os.path.join(SPRAY_LOG_DIR, day_name)
+        if not os.path.isdir(day_path):
+            continue
+        for fname in sorted(os.listdir(day_path)):
+            if not fname.endswith(".csv"):
+                continue
+            fpath = os.path.join(day_path, fname)
+            try:
+                with open(fpath, "r", newline="") as f:
+                    rows = list(csv.DictReader(f))
+            except OSError:
+                continue
+            if rows:
+                records.append((fpath, rows[0]))
+    return records
+
+
+def rewrite_last_run_comment(comment):
+    """Rewrites the most recent run's file with its comments field updated.
+    Returns False if there are no runs logged yet."""
+    records = read_run_records()
+    if not records:
+        return False
+    filepath, row = records[-1]
+    row["comments"] = comment
+    write_run_record_row(filepath, row)
+    return True
+
+
+_current_run_record = None  # set by start_print() on success, consumed and cleared by _on_run_finished_log()
+
+
+def _snapshot_run_record():
+    """Snapshots the validated values that actually produced the job
+    currently loaded as path_file -- the globals (SPRAYER_WIDTH, FEEDRATE,
+    OVERRUN, NUM_PASSES), not raw textbox strings. Widget reads here
+    (shape/width/length/units/path type/servo angle) mirror what
+    regenerate_if_stale() just used to (re)generate path_file."""
+    return RunRecord(
+        timestamp_start=datetime.now().isoformat(timespec="seconds"),
+        shape=lb.get(),
+        width_mm=get_width(),
+        length_mm=get_length(),
+        units_as_entered=metric_option.get(),
+        path_type=path_lb.get(),
+        sprayer_width_mm=SPRAYER_WIDTH,
+        feedrate=FEEDRATE,
+        overrun_mm=OVERRUN,
+        num_passes=NUM_PASSES,
+        servo_angle=get_servo_angle(),
+        continuous_servo=CONTINUOUS_SERVO_VAR.get(),
+        gcode_filename=path_file,
+    )
+
+
+def _on_run_finished_log(record):
+    """Subscribed to subscribe_run_finished(); completes and appends the
+    RunRecord snapshotted when the run started. Runs for every stop reason
+    (completed, user_stop, emergency_stop, external_cancel, error) -- there
+    is no reason that skips logging."""
+    global _current_run_record
+    reason = record.get("reason")
+    if _current_run_record is None:
+        logger.warning(f"[Run Log] Run finished (reason={reason}) but no run record was snapshotted; nothing logged.")
+        return
+
+    end_dt = datetime.now()
+    try:
+        start_dt = datetime.fromisoformat(_current_run_record.timestamp_start)
+        duration_s = round((end_dt - start_dt).total_seconds(), 1)
+    except ValueError:
+        duration_s = 0.0
+
+    _current_run_record.timestamp_end = end_dt.isoformat(timespec="seconds")
+    _current_run_record.duration_s = duration_s
+    _current_run_record.stop_reason = reason
+    _current_run_record.comments = comments_textbox.get("1.0", "end").strip()
+
+    run_log_path = append_run_record(_current_run_record)
+    logger.info(f"[Run Log] Run finished: reason={reason} duration_s={duration_s} -> logged to {run_log_path}")
+
+    _current_run_record = None
+    comments_textbox.delete("1.0", "end")
+    refresh_run_table()
+
+
+subscribe_run_finished(_on_run_finished_log)
+
+
+def attach_comment_to_last_run():
+    """'attach comment to last run' button: rewrites the last CSV row's
+    comments field with whatever's currently in the comments box, for
+    after-the-fact annotation."""
+    comment = comments_textbox.get("1.0", "end").strip()
+    if rewrite_last_run_comment(comment):
+        logger.info("[Run Log] Attached comment to last run.")
+        refresh_run_table()
+    else:
+        logger.warning("[Run Log] No runs logged yet; nothing to attach a comment to.")
+
+
+_run_rows_by_iid = {}
+
+
+def refresh_run_table():
+    """Reloads every per-run file under SPRAY_LOG_DIR into run_tree, newest
+    run first."""
+    run_tree.delete(*run_tree.get_children())
+    _run_rows_by_iid.clear()
+    records = list(reversed(read_run_records()))
+    for i, (filepath, row) in enumerate(records):
+        iid = str(i)
+        _run_rows_by_iid[iid] = (filepath, row)
+        run_tree.insert("", "end", iid=iid, values=(
+            row.get("timestamp_start", ""),
+            row.get("shape", ""),
+            row.get("path_type", ""),
+            row.get("servo_angle", ""),
+            row.get("continuous_servo", ""),
+            row.get("duration_s", ""),
+            row.get("stop_reason", ""),
+        ))
+
+
+def _on_run_row_double_click(event):
+    """Opens an editable form for the double-clicked run -- every
+    RunRecord field can be changed and saved, which rewrites that run's
+    specific file in place and refreshes the table."""
+    selected = run_tree.selection()
+    if not selected:
+        return
+    entry = _run_rows_by_iid.get(selected[0])
+    if not entry:
+        return
+    filepath, row = entry
+
+    detail = tk.Toplevel(root)
+    detail.title(f"Edit Run - {row.get('timestamp_start', '')}")
+    detail.grid_columnconfigure(1, weight=1)
+
+    field_entries = {}
+    for i, key in enumerate(RUN_LOG_CSV_FIELDS):
+        tk.Label(detail, text=key).grid(row=i, column=0, sticky="w", padx=8, pady=3)
+        field_entry = tk.Entry(detail, width=50)
+        field_entry.insert(0, row.get(key, ""))
+        field_entry.grid(row=i, column=1, sticky="ew", padx=8, pady=3)
+        field_entries[key] = field_entry
+
+    def _save_edits():
+        updated_row = {key: field_entries[key].get() for key in RUN_LOG_CSV_FIELDS}
+        write_run_record_row(filepath, updated_row)
+        logger.info(f"[Run Log] Updated run record: {filepath}")
+        detail.destroy()
+        refresh_run_table()
+
+    save_button = tk.Button(detail, text="Save", command=_save_edits)
+    save_button.grid(row=len(RUN_LOG_CSV_FIELDS), column=0, columnspan=2, pady=10)
+
+
 ###################
 # START OF PROGRAM#
 ###################
@@ -1881,6 +2748,10 @@ background_setup() #connects to arduino and octoprint server
 # update_gui_coordinates()
 
 ctk.set_default_color_theme("dark-blue")
+ctk.set_appearance_mode("dark")  # forced (was following system light/dark) so every widget's
+                                  # light/dark color pair resolves correctly against the Control/Log
+                                  # tabs' background, which is now forced solid black below --
+                                  # otherwise light-mode text colors would be unreadable against it
 
 root = ctk.CTk()
 root.title("Draw Substrate Boundary")
@@ -1888,11 +2759,24 @@ root.title("Draw Substrate Boundary")
 root.after(100, drain_octoprint_results)
 
 root.grid_columnconfigure(0, weight=1)
-root.grid_rowconfigure(0, weight=0) # Keeps tabview tight to the top
-root.grid_rowconfigure(1, weight=1)
+root.grid_rowconfigure(0, weight=1)
 
-## TabView
-tabview = ctk.CTkTabview(master=root)
+## Top-level TabView: existing UI lives on "Control", run history on "Log"
+main_tabview = ctk.CTkTabview(master=root)
+main_tabview.grid(row=0, column=0, padx=0, pady=0, sticky="nsew")
+
+control_tab = main_tabview.add("Control")  # add tab at the end
+log_tab = main_tabview.add("Log")  # add tab at the end
+
+control_tab.configure(fg_color="black")
+log_tab.configure(fg_color="black")
+
+control_tab.grid_columnconfigure(0, weight=1)
+control_tab.grid_rowconfigure(0, weight=0) # Keeps tabview tight to the top
+control_tab.grid_rowconfigure(1, weight=1)
+
+## TabView (Dimensions / Additional inputs -- nested inside the Control tab)
+tabview = ctk.CTkTabview(master=control_tab)
 tabview.grid(row=0, column=0, padx=0, pady=0, sticky="nw")
 
 dim_tab = tabview.add("Dimensions")  # add tab at the end
@@ -2094,12 +2978,25 @@ feedratetb = ctk.CTkEntry(feedrate_frame, width=80, height=7)
 feedratetb.insert(0, str(FEEDRATE))   # prefill with default
 feedratetb.grid(row=0, column=1, padx=(45, 10))
 
-ctk.CTkButton(feedrate_frame, width=45, text="Set Feedrate", command=setFeedrate).grid(row=1, 
+ctk.CTkButton(feedrate_frame, width=45, text="Set Feedrate", command=setFeedrate).grid(row=1,
                                                                                        column=1,
                                                                                        padx=(40,0),
                                                                                        pady=(5, 15),
                                                                                        columnspan=2)
 ###### FEEDRATE SELECTION #######
+
+###### CONTINUOUS SERVO SELECTION #######
+continuous_servo_frame = ctk.CTkFrame(extra_tab, fg_color="transparent")
+continuous_servo_frame.grid(row=4, column=0, columnspan=2, padx=(5,0), pady=(10, 0), sticky="ew")
+
+continuous_servo_label = ctk.CTkLabel(
+    continuous_servo_frame, font=("Lexend", 13), text="Hold Servo at Spray Angle Continuously:")
+continuous_servo_label.grid(row=0, column=0, padx=(5, 10), pady=(0, 0), sticky="w")
+
+CONTINUOUS_SERVO_VAR = ctk.BooleanVar(value=False)
+continuous_servo_switch = ctk.CTkSwitch(continuous_servo_frame, text="", variable=CONTINUOUS_SERVO_VAR)
+continuous_servo_switch.grid(row=0, column=1, padx=(10, 0), pady=(0, 0))
+###### CONTINUOUS SERVO SELECTION #######
 
 # ###### HEIGHT SELECTION #######
 # height_frame = ctk.CTkFrame(extra_tab, fg_color="transparent")
@@ -2113,17 +3010,17 @@ ctk.CTkButton(feedrate_frame, width=45, text="Set Feedrate", command=setFeedrate
 # # tk.Button(control_frame, text="Move servo", command=move_servo).grid(row=10, column=0)
 # ###### HEIGHT SELECTION #######
 
-generate_button = ctk.CTkButton(root, text="Generate!", command=finish)
+generate_button = ctk.CTkButton(control_tab, text="Generate!", command=finish)
 generate_button.grid(row=1, column=0, pady=(0, 10))
 
 ###### MACHINE STATE LABEL #######
 machine_state_str = ctk.StringVar(value=f"State: {machine_state.state.value}")
-machine_state_label = ctk.CTkLabel(root, textvariable=machine_state_str, font=ctk.CTkFont(size=12, weight="bold"))
+machine_state_label = ctk.CTkLabel(control_tab, textvariable=machine_state_str, font=ctk.CTkFont(size=12, weight="bold"))
 machine_state_label.grid(row=1, column=1, pady=(0, 10), sticky="w")
 ###### MACHINE STATE LABEL #######
 
 ###### MACHINE / PRINT CONTROL #######
-control_frame = ctk.CTkFrame(root, fg_color="transparent")
+control_frame = ctk.CTkFrame(control_tab, fg_color="transparent")
 control_frame.grid(row=3, column=0, columnspan=3, sticky="ew", padx=10, pady=(0, 10))
 
 connect_button = ctk.CTkButton(control_frame, text="Connect", command=connect_machine)
@@ -2137,6 +3034,12 @@ start_print_button.grid(row=0, column=2, padx=5, pady=5)
 
 stop_print_button = ctk.CTkButton(control_frame, text="Stop Print", command=stop_print)
 stop_print_button.grid(row=0, column=3, padx=5, pady=5)
+
+pause_print_button = ctk.CTkButton(control_frame, text="Pause Print", command=pause_print)
+pause_print_button.grid(row=0, column=6, padx=5, pady=5)
+
+resume_print_button = ctk.CTkButton(control_frame, text="Resume Print", command=resume_print)
+resume_print_button.grid(row=0, column=7, padx=5, pady=5)
 
 estop_button = ctk.CTkButton(
     control_frame, text="E-STOP", command=emergency_stop,
@@ -2153,7 +3056,7 @@ reset_reconnect_button.grid(row=0, column=5, padx=5, pady=5)
 reset_reconnect_button.grid_remove()  # only shown while ESTOPPED
 
 estop_failure_banner = ctk.CTkLabel(
-    root, text="E-STOP SEND FAILED — MACHINE MAY STILL BE MOVING — USE PHYSICAL CUTOFF",
+    control_tab, text="E-STOP SEND FAILED — MACHINE MAY STILL BE MOVING — USE PHYSICAL CUTOFF",
     fg_color="#B00020", text_color="white", font=ctk.CTkFont(size=16, weight="bold"),
     corner_radius=0,
 )
@@ -2166,11 +3069,49 @@ def _show_estop_failure_banner():
 def _hide_estop_failure_banner():
     estop_failure_banner.grid_remove()
 
+###### G-CODE CONSOLE #######
+gcode_console_frame = ctk.CTkFrame(control_tab, fg_color="transparent")
+gcode_console_frame.grid(row=5, column=0, columnspan=3, sticky="ew", padx=10, pady=(0, 10))
+gcode_console_frame.grid_columnconfigure(0, weight=1)
+
+gcode_console_label = ctk.CTkLabel(gcode_console_frame, font=("Lexend", 12), text="Send Custom G-code:")
+gcode_console_label.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 2))
+
+gcode_console_entry = ctk.CTkEntry(gcode_console_frame, placeholder_text="e.g. G28 X Y")
+gcode_console_entry.grid(row=1, column=0, sticky="ew", padx=(0, 10))
+
+def send_custom_gcode(event=None):
+    command = gcode_console_entry.get().strip()
+    if not command:
+        return
+
+    def _on_success(response):
+        if response.status_code == 204:
+            logger.info(f"Sent custom G-code: {command}")
+        else:
+            logger.error(f"Custom G-code failed: {response.status_code} - {response.text}")
+
+    def _on_error(exc):
+        logger.error(f"Failed to send custom G-code '{command}': {exc}")
+
+    if machine_state.state == MachineState.PRINTING:
+        logger.warning(f"Sending custom G-code while a print is active: {command}")
+    octoprint_client.send_commands([command], on_success=_on_success, on_error=_on_error)
+    gcode_console_entry.delete(0, "end")
+
+gcode_console_entry.bind("<Return>", send_custom_gcode)
+
+gcode_console_button = ctk.CTkButton(gcode_console_frame, text="Send", width=70, command=send_custom_gcode)
+gcode_console_button.grid(row=1, column=1)
+###### G-CODE CONSOLE #######
+
 def _update_control_buttons(state):
     connect_button.configure(state="normal" if state == MachineState.DISCONNECTED else "disabled")
     disconnect_button.configure(state="normal" if state not in (MachineState.DISCONNECTED, MachineState.ESTOPPED) else "disabled")
     start_print_button.configure(state="normal" if (state == MachineState.IDLE and path_file != "") else "disabled")
-    stop_print_button.configure(state="normal" if state == MachineState.PRINTING else "disabled")
+    stop_print_button.configure(state="normal" if state in (MachineState.PRINTING, MachineState.PAUSED) else "disabled")
+    pause_print_button.configure(state="normal" if state == MachineState.PRINTING else "disabled")
+    resume_print_button.configure(state="normal" if state == MachineState.PAUSED else "disabled")
     estop_button.configure(state="normal" if state != MachineState.DISCONNECTED else "disabled")
     if state == MachineState.ESTOPPED:
         reset_reconnect_button.grid()
@@ -2187,11 +3128,12 @@ def _on_completion_servo_zero_error(exc):
     logger.error(f"Failed to zero servo on completion: {exc}")
 
 def _on_progress_observed(progress):
-    # Retains the freshest progress reading seen *while actually PRINTING*,
-    # so post-run noise (a reset/None reading right after completion or
-    # cancellation) never overwrites the meaningful last-observed value that
+    # Retains the freshest progress reading seen *while actually PRINTING or
+    # PAUSED* (a paused run is still an active, unfinished run), so post-run
+    # noise (a reset/None reading right after completion or cancellation)
+    # never overwrites the meaningful last-observed value that
     # request_close()'s close-time tiebreaker falls back on.
-    if machine_state.state == MachineState.PRINTING and progress:
+    if machine_state.state in (MachineState.PRINTING, MachineState.PAUSED) and progress:
         _run_evidence['last_known_progress'] = progress
 
 def _progress_indicates_completion(progress):
@@ -2223,7 +3165,7 @@ def _on_machine_state_changed(new_state):
     if new_state != MachineState.ESTOPPED:
         _hide_estop_failure_banner()
 
-    if new_state == MachineState.IDLE and _previous_machine_state in (MachineState.PRINTING, MachineState.STOPPING):
+    if new_state == MachineState.IDLE and _previous_machine_state in (MachineState.PRINTING, MachineState.PAUSED, MachineState.STOPPING):
         request_close()
     elif new_state in (MachineState.ERROR, MachineState.DISCONNECTED):
         # No dangling runs: records evidence and requests a close regardless
@@ -2234,39 +3176,82 @@ def _on_machine_state_changed(new_state):
 
     _previous_machine_state = new_state
 
+def _on_progress_update_head_marker(progress):
+    """Drives the live head marker's target from OctoPrint's streamed filepos
+    while a job is running or paused. No-ops for other states (mark_progress
+    is a no-op when no path is loaded, and idle-time position is driven by
+    jog_machine's set_head_target() calls instead). Also mirrors the
+    interpolated position into CURRENT_X/Y so the X/Y textual readout tracks
+    the head during printing too, not just during jogging."""
+    global CURRENT_X, CURRENT_Y
+    if progress and machine_state.state in (MachineState.PRINTING, MachineState.PAUSED):
+        path_viewer.mark_progress(progress.get("filepos"))
+        target = path_viewer.get_head_target()
+        if target is not None:
+            CURRENT_X, CURRENT_Y = target
+
 machine_state.subscribe(_on_machine_state_changed)
 machine_state.subscribe_flags(_on_flags_observed)
 machine_state.subscribe_progress(_on_progress_observed)
+machine_state.subscribe_progress(_on_progress_update_head_marker)
 machine_state.subscribe_estop_corroboration(_on_estop_corroborated)
 _update_control_buttons(machine_state.state)
-machine_state.start_polling(1000)
+machine_state.start_polling(500)  # 2Hz. This was briefly dropped to 300ms, reverted to 1000ms after a
+                                   # GUI freeze -- but that freeze turned out to be an unrelated logging
+                                   # deadlock (TextLogHandler touching a Tk widget from a background
+                                   # thread), now fixed at the root, plus MAX_DRAIN_PER_TICK capping
+                                   # drain_octoprint_results() so a backlog can't stall the event loop
+                                   # either way. Polling rate itself was never actually the problem.
+                                   # 500ms is a deliberately modest step up from 1000ms (not back to the
+                                   # 300ms that coincided with the original report) to keep the live head
+                                   # marker/X-Y readout more responsive during printing without loading
+                                   # the single worker thread much harder. If GUI freezes ever recur,
+                                   # this is the first thing to revert -- but check for a real deadlock
+                                   # with `py-spy dump --pid <pid>` first rather than assuming it's this.
 ###### MACHINE / PRINT CONTROL #######
 
 ###### LOG / FEEDBACK BOX #######
-log_frame = tk.Frame(root)
+log_frame = tk.Frame(control_tab, bg="black")
 log_frame.grid(row=2, column=0, columnspan=3, sticky="ew", padx=10, pady=5)
 
-tk.Label(log_frame, text="Log:", font=("Lexend", 12)).pack(anchor="w")
+tk.Label(log_frame, text="Log:", font=("Lexend", 12), bg="black", fg="white").pack(anchor="w")
 
 log_scrollbar = tk.Scrollbar(log_frame)
 log_scrollbar.pack(side="right", fill="y")
 
-log_box = tk.Text(log_frame, height=8, state="disabled", yscrollcommand=log_scrollbar.set)
+log_box = tk.Text(log_frame, height=8, state="disabled", yscrollcommand=log_scrollbar.set,
+                   bg="black", fg="white", insertbackground="white")
 log_box.pack(fill="x")
 log_scrollbar.config(command=log_box.yview)
 
 gui_handler = TextLogHandler(log_box)
 gui_handler.setFormatter(logging.Formatter('%(levelname)s: %(message)s'))
 logger.addHandler(gui_handler)
+
+def _drain_log_queue():
+    gui_handler.drain()
+    root.after(100, _drain_log_queue)
+
+_drain_log_queue()
 ###### LOG / FEEDBACK BOX #######
 
 # ##### White Canvas above selectors
-canvas = tk.Canvas(root, width=CANVAS_W, height=CANVAS_H, bg="white")
-canvas.grid(row = 0, column=1) # Put the Canvas in row 0, col 0 
+canvas = tk.Canvas(control_tab, width=CANVAS_W, height=CANVAS_H, bg="white")
+canvas.grid(row = 0, column=1) # Put the Canvas in row 0, col 0
 # #####
 
+path_viewer = PathViewer(canvas)
+path_viewer.viewport.fit((-50.0, -50.0, 50.0, 50.0))  # sane default zoom before any shape is picked
+path_viewer.redraw_full()
+
+def _animate_head_marker():
+    path_viewer.animate_tick()
+    root.after(HEAD_ANIMATION_INTERVAL_MS, _animate_head_marker)
+
+_animate_head_marker()
+
 ##### Jog Panel #######
-jog_panel = ctk.CTkFrame(root, fg_color="transparent", width=270)
+jog_panel = ctk.CTkFrame(control_tab, fg_color="transparent", width=270)
 jog_panel.grid_propagate(False)
 jog_panel.grid(row=0, column=2, padx=(20, 20), pady=(30, 0), sticky="nswe")
 
@@ -2275,7 +3260,7 @@ jog_panel.grid_columnconfigure(1, weight=1)
 jog_panel.grid_columnconfigure(2, weight=1)
 
 jog_panel.grid_rowconfigure(0, weight=1)  # Top buffer spring
-jog_panel.grid_rowconfigure(5, weight=1)  # Bottom buffer spring
+jog_panel.grid_rowconfigure(7, weight=1)  # Bottom buffer spring
 
 # jogpanel_label = ctk.CTkLabel(jog_panel, font=ctk.CTkFont(size=15, weight="bold"), text="Work Home Coordinates:")
 # jogpanel_label.grid(row=0, columnspan=3, column=0)
@@ -2312,23 +3297,90 @@ jog_option = ctk.CTkSegmentedButton(
 )
 jog_option.grid(row=4, column=0, columnspan=3, padx=(10, 0), pady=(20, 0), sticky="w")
 
+jog_speed_label = ctk.CTkLabel(jog_panel, font=ctk.CTkFont(size=12), text="Jog Speed (mm/min):")
+jog_speed_label.grid(row=5, column=0, columnspan=3, padx=(10, 0), pady=(10, 0), sticky="w")
+
+jog_speed_tb = ctk.CTkEntry(jog_panel, width=80, height=7)
+jog_speed_tb.insert(0, str(JOG_FEEDRATE))  # prefill with default
+jog_speed_tb.grid(row=6, column=0, columnspan=2, padx=(10, 0), pady=(5, 0), sticky="w")
+
+ctk.CTkButton(jog_panel, width=45, text="Set", command=set_jog_speed).grid(
+    row=6, column=2, padx=(0, 10), pady=(5, 0), sticky="w")
+
 x_coord_str = ctk.StringVar(value="X: 0.0 mm")
 y_coord_str = ctk.StringVar(value="Y: 0.0 mm")
 z_coord_str = ctk.StringVar(value="Z: 0.0 mm")
 
 x_display = ctk.CTkLabel(jog_panel, textvariable=x_coord_str, font=ctk.CTkFont(size=14, weight="bold"), text_color="#3b8ed0")
-x_display.grid(row=5, column=0, columnspan=2, padx=(0, 40))
+x_display.grid(row=7, column=0, columnspan=2, padx=(0, 40))
 
 y_display = ctk.CTkLabel(jog_panel, textvariable=y_coord_str, font=ctk.CTkFont(size=14, weight="bold"), text_color="#3b8ed0")
-y_display.grid(row=5, column=1, columnspan=2, padx=(30,0))
+y_display.grid(row=7, column=1, columnspan=2, padx=(30,0))
 
 z_display = ctk.CTkLabel(jog_panel, textvariable=z_coord_str, font=ctk.CTkFont(size=14, weight="bold"), text_color="#3b8ed0")
-z_display.grid(row=5, column=2, columnspan=2, padx=(30,0))
+z_display.grid(row=7, column=2, columnspan=2, padx=(30,0))
 update_gui_coordinates()
 
 panel_note = ctk.CTkLabel(jog_panel, text="Click ⌂ to home the machine!")
-panel_note.grid(row=6, columnspan=3, column=0, pady=(5, 0))
+panel_note.grid(row=8, columnspan=3, column=0, pady=(5, 0))
 ##### Jog Panel #######
+
+##### Log Tab (run history) #######
+log_tab.grid_columnconfigure(0, weight=1)
+log_tab.grid_rowconfigure(3, weight=1)
+
+csv_path_label = ctk.CTkLabel(
+    log_tab, text=f"Logs folder: {SPRAY_LOG_DIR} (one file per run, under a folder per day)",
+    font=ctk.CTkFont(size=11), text_color=("black", "white")
+)
+csv_path_label.grid(row=0, column=0, padx=10, pady=(10, 5), sticky="w")
+
+comments_frame = ctk.CTkFrame(log_tab, fg_color="transparent")
+comments_frame.grid(row=1, column=0, padx=10, pady=5, sticky="ew")
+comments_frame.grid_columnconfigure(0, weight=1)
+
+ctk.CTkLabel(comments_frame, text="Comments (saved with the run when it ends):").grid(
+    row=0, column=0, sticky="w")
+comments_textbox = ctk.CTkTextbox(comments_frame, height=60)
+comments_textbox.grid(row=1, column=0, pady=(2, 5), sticky="ew")
+
+log_buttons_frame = ctk.CTkFrame(log_tab, fg_color="transparent")
+log_buttons_frame.grid(row=2, column=0, padx=10, pady=(0, 10), sticky="ew")
+
+attach_comment_button = ctk.CTkButton(
+    log_buttons_frame, text="Attach comment to last run", command=attach_comment_to_last_run)
+attach_comment_button.grid(row=0, column=0, padx=(0, 10))
+
+refresh_runs_button = ctk.CTkButton(log_buttons_frame, text="Refresh", command=refresh_run_table)
+refresh_runs_button.grid(row=0, column=1)
+
+table_frame = ctk.CTkFrame(log_tab, fg_color="transparent")
+table_frame.grid(row=3, column=0, padx=10, pady=(0, 10), sticky="nsew")
+table_frame.grid_columnconfigure(0, weight=1)
+table_frame.grid_rowconfigure(0, weight=1)
+
+run_tree_style = ttk.Style()
+run_tree_style.theme_use("clam")  # the default ttk theme mostly ignores background/foreground overrides
+run_tree_style.configure("Treeview", background="black", foreground="white", fieldbackground="black")
+run_tree_style.configure("Treeview.Heading", background="black", foreground="white")
+run_tree_style.map("Treeview", background=[("selected", "#333333")], foreground=[("selected", "white")])
+
+run_tree_columns = ("timestamp_start", "shape", "path_type", "servo_angle", "continuous_servo", "duration_s", "stop_reason")
+run_tree = ttk.Treeview(table_frame, columns=run_tree_columns, show="headings", height=15)
+for col, heading in zip(run_tree_columns,
+                         ["Start Time", "Shape", "Path Type", "Servo Angle", "Continuous Servo", "Duration (s)", "Stop Reason"]):
+    run_tree.heading(col, text=heading)
+    run_tree.column(col, width=130, anchor="w")
+run_tree.grid(row=0, column=0, sticky="nsew")
+
+run_tree_scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=run_tree.yview)
+run_tree.configure(yscrollcommand=run_tree_scrollbar.set)
+run_tree_scrollbar.grid(row=0, column=1, sticky="ns")
+
+run_tree.bind("<Double-1>", _on_run_row_double_click)
+
+refresh_run_table()
+##### Log Tab (run history) #######
 
 root.mainloop()
 
