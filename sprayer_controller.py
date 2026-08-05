@@ -31,6 +31,7 @@ SPRAYER_WIDTH = 2.5   # in millimeters; 2.5 is default for ucei sprayer
 FEEDRATE = 1000  #default
 OVERRUN = 0
 NUM_PASSES = 1
+PASS_DELAY_S = 5  # seconds to dwell/cool down between passes (DWELL block in write_gcode())
 JOG_FEEDRATE = 1500  # mm/min used for manual jog moves (separate from the spray-path FEEDRATE)
 BRUSH_ANGLE = 30  #in degrees
 RECTANGLE = "Rectangle"
@@ -1592,7 +1593,7 @@ def write_gcode(filename, paths):
         for path in paths:
             print("path: ",path)
             if path == "DWELL":
-                logger.info("Pass complete; parking at origin and cooling down for 5s before the next pass.")
+                logger.info(f"Pass complete; parking at origin and cooling down for {PASS_DELAY_S}s before the next pass.")
                 f.write("M400\n")
                 f.write("M280 P0 S0\n") # Spray OFF
                 byte_start = f.tell()
@@ -1603,7 +1604,7 @@ def write_gcode(filename, paths):
                     "byte_start": byte_start, "byte_end": byte_end,
                 })
                 last_xy = (0.0, 0.0)
-                f.write("G4 S5\n")    # 2. Dwell for 5 seconds
+                f.write(f"G4 S{PASS_DELAY_S}\n")    # 2. Dwell between passes
                 servo_engaged = False  # continuous mode re-engages after the next transit move
                 continue               # 3. Move to the next pass (45 degrees)
             x0, y0 = path[0]
@@ -1920,6 +1921,21 @@ def setFeedrate():
             mb.showwarning("Feedrate must be a positive integer")
     except ValueError:
         mb.showwarning("Please enter a whole number for feedrate")
+
+def setPassDelay():
+    global PASS_DELAY_S
+    value = passdelaytb.get()
+    if value == "":
+        return   # if nothing entered use current PASS_DELAY_S
+    try:
+        d = float(value)
+        if d >= 0:
+            PASS_DELAY_S = d
+            logger.info(f"Pass delay set to: {PASS_DELAY_S}s")
+        else:
+            mb.showwarning("Pass delay cannot be negative")
+    except ValueError:
+        mb.showwarning("Please enter a valid number for pass delay")
 
 def open_in_candle(gcode_filename):
     os = sys.platform
@@ -2985,9 +3001,27 @@ ctk.CTkButton(feedrate_frame, width=45, text="Set Feedrate", command=setFeedrate
                                                                                        columnspan=2)
 ###### FEEDRATE SELECTION #######
 
+###### PASS DELAY SELECTION #######
+passdelay_frame = ctk.CTkFrame(extra_tab, fg_color="transparent")
+passdelay_frame.grid(row=4, column=0, columnspan=2, padx=(5,0), pady=(10, 0), sticky="ew")
+
+passdelay_label = ctk.CTkLabel(passdelay_frame, font=("Lexend", 13), text="Pass Delay (s):")
+passdelay_label.grid(row=0, column=0, padx=(5, 25), pady=(0, 0))
+
+passdelaytb = ctk.CTkEntry(passdelay_frame, width=80, height=7)
+passdelaytb.insert(0, str(PASS_DELAY_S))   # prefill with default
+passdelaytb.grid(row=0, column=1, padx=(45, 10))
+
+ctk.CTkButton(passdelay_frame, width=45, text="Set Pass Delay", command=setPassDelay).grid(row=1,
+                                                                                            column=1,
+                                                                                            padx=(40,0),
+                                                                                            pady=(5, 15),
+                                                                                            columnspan=2)
+###### PASS DELAY SELECTION #######
+
 ###### CONTINUOUS SERVO SELECTION #######
 continuous_servo_frame = ctk.CTkFrame(extra_tab, fg_color="transparent")
-continuous_servo_frame.grid(row=4, column=0, columnspan=2, padx=(5,0), pady=(10, 0), sticky="ew")
+continuous_servo_frame.grid(row=5, column=0, columnspan=2, padx=(5,0), pady=(10, 0), sticky="ew")
 
 continuous_servo_label = ctk.CTkLabel(
     continuous_servo_frame, font=("Lexend", 13), text="Hold Servo at Spray Angle Continuously:")
