@@ -10,3 +10,7 @@ __pycache__/
 offset.gcode
 config.json
 work_home_state.json
+sprayer_app.log*
+clog_state.json
+unclog.gcode
+pump_state.json

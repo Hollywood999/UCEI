@@ -2,5 +2,6 @@
   "octoprint_url": "http://127.0.0.1:5001/",
   "octoprint_port": 5001,
   "api_key": "REPLACE_WITH_OCTOPRINT_API_KEY",
-  "arduino_port": "/dev/ttyACM0"
+  "arduino_port": "/dev/ttyACM0",
+  "arduino_baud": 250000
 }
