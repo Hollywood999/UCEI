@@ -3615,6 +3615,8 @@ def disconnect_machine():
     octoprint_client.disconnect_printer(on_success=_on_success, on_error=_on_error)
 
 def start_print():
+    if ai_controller is not None and ai_controller.intercept_start():
+        return  # AI controller switched on: it sends the job one pass at a time (switched off: no effect)
     if not _validate_recorded_settings():
         return
     if not regenerate_if_stale():
@@ -6082,6 +6084,20 @@ for _seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
 mark_interrupted_runs()  # runs left "in_progress" by a crash / power cut
 refresh_run_table()
 ##### Log Tab (run history) #######
+
+###### AI CONTROLLER (optional; all of it lives in ai_controller.py) #######
+ai_tab = tabview.add("AI")
+try:
+    import ai_controller
+    ai_controller.install(globals(), ai_tab)
+except Exception as _e:  # file or package missing: everything else works as before, the option is greyed out
+    ai_controller = None
+    logger.warning(f"AI controller not available: {_e}")
+    for _w in ai_tab.winfo_children():
+        _w.destroy()
+    ctk.CTkSwitch(ai_tab, text="AI controller (optional)", state="disabled").grid(row=0, column=0, padx=10, pady=(10, 4), sticky="w")
+    ctk.CTkLabel(ai_tab, text=f"Not available: {_e}", wraplength=380, justify="left").grid(row=1, column=0, padx=10, sticky="w")
+###### AI CONTROLLER #######
 
 root.mainloop()
 

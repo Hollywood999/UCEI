@@ -14,3 +14,5 @@ sprayer_app.log*
 clog_state.json
 unclog.gcode
 pump_state.json
+ai_config.json
+ai_calibration.npz

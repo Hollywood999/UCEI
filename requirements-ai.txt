@@ -1,0 +1,5 @@
+# Only for the optional AI controller (ai_controller.py). Not installed by launch_gui.sh.
+# numpy comes from requirements.txt. Install this one WITHOUT its dependencies, so that the numpy
+# the controller already runs with is left alone (see the README, "AI controller"):
+#     pip install --no-deps -r requirements-ai.txt
+opencv-python-headless>=4.8
