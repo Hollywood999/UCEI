@@ -318,7 +318,7 @@ class Ink(unittest.TestCase):
         dry = ai.ink_line(ink(0.054), ai.NONE, 3, False)
         self.assertIn(f"54.0 {UL} pushed by the pump so far in this job; the 18.0 {UL} of this pass left no wet spot.", dry)
         self.assertIn(f"Pass 4 would push 18.0 {UL} more.", dry)
-        self.assertIn("landed could not be seen", ai.ink_line(ink(), ai.UNKNOWN, 2, False))
+        self.assertIn("could not be seen to land", ai.ink_line(ink(), ai.UNKNOWN, 2, False))
         last = ai.ink_line(ink(0.09), ai.SEEN, 5, True)
         self.assertIn(f"90.0 {UL}", last)
         self.assertNotIn("would push", last)

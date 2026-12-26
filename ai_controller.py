@@ -281,7 +281,7 @@ def advise_angle(history, cfg, unclog_after_last=False):
     spot = last["spot"]
     if spot == UNKNOWN:
         return {"action": "keep", "to": ang, "warn": True,
-                "why": "The wet spot could not be judged, so the trigger angle is not changed on a guess."}
+                "why": "Wet spot not judged: the trigger angle stays as it is."}
     if spot == TOO_MUCH:
         to = max(lo, ang - step)
         if to >= ang:
@@ -317,11 +317,11 @@ def advise_angle(history, cfg, unclog_after_last=False):
     unclog_tried = any(h.get("unclog_before") for h in history[len(history) - run:])
     if ang >= hi or raised >= cfg["max_raise_deg"]:
         why = (f"at the upper limit of {g(hi)} degrees" if ang >= hi
-               else f"after raising the angle by {g(raised)} degrees from {g(start)}" if raised > 0
+               else f"up to {g(ang)} degrees ({g(raised)} above the start)" if raised > 0
                else "and the settings allow no higher angle")
-        again = " Unclog was already run in this job: also check the ink supply." if unclog_tried else ""
+        again = " Unclog was already run: also check the ink supply." if unclog_tried else ""
         return {"action": "unclog", "to": start, "warn": True,
-                "why": f"Still no wet spot {why}: Unclog is next." + again}
+                "why": f"No wet spot {why}: Unclog is next." + again}
     to = min(ang + step, hi, start + cfg["max_raise_deg"])
     return {"action": "raise", "to": to, "warn": True,
             "why": f"No wet spot in {passes(run)} at {g(ang)} degrees, so the angle goes up by {g(to - ang)}."}
@@ -1106,7 +1106,7 @@ def ink_line(ink, spot, pass_no, last, unclog=False):
         if spot == NONE:
             dry = f"; {of} left no wet spot."
         elif spot == UNKNOWN:
-            dry = f"; whether {of} landed could not be seen."
+            dry = f"; {of} could not be seen to land."
         else:
             dry = " (pushed, not measured on the plate)."
     text += dry
@@ -1256,9 +1256,11 @@ def build_proposal(m, job, cfg, fits=None):
     if plan["step"] != (0.0, 0.0):
         out["step"], out["total"] = plan["step"], plan["total"]
         wants.append(f"shift the next pass {direction_words(*plan['step'])}")
-        lim = ("; " + ", ".join(plan["limited"])) if plan["limited"] else ""
-        whys.append(f"{plan['why'][0].upper()}{plan['why'][1:]}{lim}. The path centre is then "
-                    f"{_total_words(plan['total'])} (limit {cfg['max_total_mm']:g} mm).")
+        lim = ("; " + " and ".join(x if i == 0 else x.replace("limited to ", "", 1)
+                                   for i, x in enumerate(plan["limited"]))) if plan["limited"] else ""
+        cap = "" if any("in total" in x for x in plan["limited"]) else f" (limit {cfg['max_total_mm']:g} mm)"
+        whys.append(f"{plan['why'][0].upper()}{plan['why'][1:]}{lim}. Path centre then "
+                    f"{_total_words(plan['total'])}{cap}.")
     else:
         why = "the centre reading is not sure enough (see above)" if (doubt and e is not None) else plan["why"]
         whys.append(f"Path not moved: {why}. " + ("No shift is in use." if math.hypot(*total) < 0.005 else
@@ -1472,16 +1474,16 @@ class Controller:
         self.status.grid_propagate(False)
 
         card = ctk.CTkFrame(tab, border_width=1, border_color="gray40", fg_color="gray14")
-        card.grid(row=3, column=0, columnspan=2, padx=6, pady=(0, 4), sticky="ew")
+        card.grid(row=3, column=0, columnspan=2, padx=6, pady=(0, 2), sticky="ew")
         card.grid_columnconfigure(0, weight=1)
-        self.card = ctk.CTkTextbox(card, width=392, height=238, wrap="word", font=small, fg_color="gray14",
+        self.card = ctk.CTkTextbox(card, width=392, height=252, wrap="word", font=small, fg_color="gray14",
                                    activate_scrollbars=True)
         self.card.grid(row=0, column=0, padx=4, pady=(4, 0), sticky="ew")
         for tag, colour in (("head", "#ffffff"), ("saw", "#d8d8d8"), ("wants", "#7fd1ff"), ("why", "#b9b9b9"),
                             ("warn", "#ffb347"), ("ink", "#c9a6ff"), ("label", "#8f8f8f")):
             self.card.tag_config(tag, foreground=colour)
         buttons = ctk.CTkFrame(card, fg_color="transparent")
-        buttons.grid(row=1, column=0, padx=4, pady=4, sticky="ew")
+        buttons.grid(row=1, column=0, padx=4, pady=(2, 4), sticky="ew")
         self.approve_button = ctk.CTkButton(buttons, text="Approve", width=150, height=28, font=small,
                                             command=self._guard(self._on_approve, "Approve"))
         self.approve_button.grid(row=0, column=0, padx=(0, 4))
@@ -1500,8 +1502,8 @@ class Controller:
 
         ctk.CTkLabel(tab, text="Past proposals and what was chosen (newest first):", font=ctk.CTkFont(size=11),
                      anchor="w").grid(row=4, column=0, columnspan=2, padx=10, sticky="w")
-        self.history = ctk.CTkTextbox(tab, width=400, height=52, wrap="word", font=ctk.CTkFont(size=11))
-        self.history.grid(row=5, column=0, columnspan=2, padx=6, pady=(0, 4), sticky="ew")
+        self.history = ctk.CTkTextbox(tab, width=400, height=44, wrap="word", font=ctk.CTkFont(size=11))
+        self.history.grid(row=5, column=0, columnspan=2, padx=6, pady=(0, 2), sticky="ew")
         self.history.configure(state="disabled")
 
         folder = ctk.CTkFrame(tab, fg_color="transparent")

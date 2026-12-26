@@ -479,7 +479,7 @@ class Flow(unittest.TestCase):
         self.assertIn("same colour", p["card"])
         self.assertIn("pump", p["warn"])
         self.assertEqual(p["buttons"]["approve"][1], "disabled")
-        self.assertIn("landed could not be seen", p["ink"])
+        self.assertIn("could not be seen to land", p["ink"])
         self.assertEqual([p["colours"][b] for b in ("approve", "unchanged", "stop")], [GREY] * 3)
 
     def test_black_on_black(self):
@@ -491,7 +491,7 @@ class Flow(unittest.TestCase):
         self.assertIn("too dark", p["card"])
         self.assertIn("pump", p["warn"])
         self.assertEqual((p["angle_to"], p["unclog"]), (29, False))
-        self.assertIn("landed could not be seen", p["ink"])
+        self.assertIn("could not be seen to land", p["ink"])
         self.assertEqual(p["colours"]["unchanged"], GREY)            # "Run unchanged" is not the one that stands out
 
     def test_green_on_white(self):
