@@ -12,6 +12,9 @@ What it can propose
   * a trigger-angle change or an Unclog cycle, by the lab's own rules:
     wet spot seen = not clogged; no wet spot = first raise the trigger angle,
     then Unclog; too much wet spot = lower the angle.
+Every card has an INK row: what the pump has pushed so far in this job (read
+from the pass files that were sent) and what the next pass would push (the
+host's own pump calculation). It is ink pushed, not ink seen on the plate.
 
 What it needs
   * numpy and OpenCV (requirements-ai.txt). No GPU, no PyTorch.
@@ -40,6 +43,7 @@ import re
 import time
 import queue
 import logging
+import tempfile
 import threading
 from datetime import datetime
 from dataclasses import asdict
@@ -223,7 +227,7 @@ def plan_shift(e, total, cfg, fits=None):
     n = math.hypot(nx, ny)
     if n > cfg["max_total_mm"]:
         nx, ny = nx * cfg["max_total_mm"] / n, ny * cfg["max_total_mm"] / n
-        out["limited"].append(f"limited to {cfg['max_total_mm']:g} mm in total from where the job started")
+        out["limited"].append(f"limited to {cfg['max_total_mm']:g} mm in total")
     sx, sy = nx - tx, ny - ty
     n = math.hypot(sx, sy)
     if n > cfg["max_step_mm"]:          # cannot happen while the total is inside its limit; kept as a second guard
@@ -312,15 +316,15 @@ def advise_angle(history, cfg, unclog_after_last=False):
     raised = ang - start
     unclog_tried = any(h.get("unclog_before") for h in history[len(history) - run:])
     if ang >= hi or raised >= cfg["max_raise_deg"]:
-        why = (f"the angle is at the upper limit of {g(hi)} degrees" if ang >= hi
-               else f"the angle was raised by {g(raised)} degrees from {g(start)} without a wet spot")
+        why = (f"at the upper limit of {g(hi)} degrees" if ang >= hi
+               else f"after raising the angle by {g(raised)} degrees from {g(start)}" if raised > 0
+               else "and the settings allow no higher angle")
         again = " Unclog was already run in this job: also check the ink supply." if unclog_tried else ""
         return {"action": "unclog", "to": start, "warn": True,
-                "why": f"Still no wet spot and {why}. Run Unclog, then spray at {g(start)} degrees again." + again}
+                "why": f"Still no wet spot {why}: Unclog is next." + again}
     to = min(ang + step, hi, start + cfg["max_raise_deg"])
     return {"action": "raise", "to": to, "warn": True,
-            "why": f"No wet spot in {passes(run)} at {g(ang)} degrees. Raise the trigger angle by "
-                   f"{g(to - ang)} degrees, to {g(to)}."}
+            "why": f"No wet spot in {passes(run)} at {g(ang)} degrees, so the angle goes up by {g(to - ang)}."}
 
 
 # =========================
@@ -1033,8 +1037,138 @@ def judge_spot(m, known_changes, cfg):
                           f"of the noise ({s['sd']:.2f} %)")
         return UNKNOWN, (f"nothing seen at the landing place, but the picture is too noisy now ({s['sd']:.2f} %) "
                          f"to be sure a spot of {usual:.1f} % is gone")
-    return UNKNOWN, ("nothing seen at the landing place yet in this job: either this ink does not show on this "
-                     "plate (same colour), or nothing is coming out")
+    return UNKNOWN, ("none seen yet in this job: this ink may not show on this plate (same colour), or nothing "
+                     "is coming out")
+
+
+# =========================
+# INK (pure: what the pump pushes, never what was seen to land)
+# =========================
+def gcode_pump_mm(text):
+    """Plunger travel (mm) of the pump in a job file: the sum of its Z moves
+    as the machine runs them (G90/G91, G92 Z). The pump is the Z axis of the
+    host's G-code, so this is what a file really pushes."""
+    z, travel, absolute = 0.0, 0.0, True
+    for raw in text.splitlines():
+        words = raw.split(";", 1)[0].upper().split()
+        if not words:
+            continue
+        if words[0] == "G90":
+            absolute = True
+        elif words[0] == "G91":
+            absolute = False
+        if words[0] not in ("G0", "G1", "G00", "G01", "G92"):
+            continue
+        for w in words[1:]:
+            if w[0] != "Z":
+                continue
+            try:
+                v = float(w[1:])
+            except ValueError:
+                continue
+            if words[0] == "G92":
+                z = v
+            else:
+                new = v if absolute else z + v
+                travel += abs(new - z)
+                z = new
+    return travel
+
+
+def ul_words(ml):
+    """A volume in microlitres, short enough for the card."""
+    ul = float(ml) * 1000.0
+    if ul < 0.005:
+        return "0 \u00b5L"
+    return f"{ul:.0f} \u00b5L" if ul >= 99.95 else f"{ul:.1f} \u00b5L" if ul >= 0.995 else f"{ul:.2f} \u00b5L"
+
+
+def ink_line(ink, spot, pass_no, last, unclog=False):
+    """The INK row of a card. `ink` holds millilitres, each None when it
+    could not be worked out: used_ml (pushed so far in this job), this_ml
+    (the pass just run), next_ml (what the next pass would push), unclog_ml
+    (what Unclog would push; a number or a function giving it), and pump
+    (False = the pump is off in this job). Returns "" without `ink`.
+
+    Everything here is what the pump pushed (plunger travel times syringe
+    area), not ink known to have landed, and the text says so."""
+    if not ink:
+        return ""
+    if not ink.get("pump", True):
+        return "The pump is off in this job, so it pushes no ink."
+    used, this, nxt = ink.get("used_ml"), ink.get("this_ml"), ink.get("next_ml")
+    if used is None:
+        text = "How much ink the pump has pushed in this job could not be worked out"
+        dry = "; this pass left no wet spot." if spot == NONE else "."
+    else:
+        text = f"{ul_words(used)} pushed by the pump so far in this job"
+        of = f"the {ul_words(this)} of this pass" if this is not None else "the ink of this pass"
+        if spot == NONE:
+            dry = f"; {of} left no wet spot."
+        elif spot == UNKNOWN:
+            dry = f"; whether {of} landed could not be seen."
+        else:
+            dry = " (pushed, not measured on the plate)."
+    text += dry
+    if last:
+        return text
+    after = ""
+    if unclog:
+        u = ink.get("unclog_ml")
+        u = u() if callable(u) else u
+        if u is None:
+            text += " What Unclog pushes could not be worked out."
+        elif u * 1000.0 < 0.005:
+            text += " Unclog pushes none (no pump move in its file)."
+        else:
+            text += f" Unclog would push {ul_words(u)}."
+        after = " after it"
+    if nxt is None:
+        return text + f" What pass {pass_no + 1}{after} would push could not be worked out."
+    return text + f" Pass {pass_no + 1}{after} would push {ul_words(nxt)} more."
+
+
+def ink_after_unclog(ink, pass_no):
+    """The INK row of the card shown when Unclog has finished; unclog_ml is
+    what the file that was sent for it pushed."""
+    if not ink:
+        return ""
+    if not ink.get("pump", True):
+        return "The pump is off in this job, so it pushes no ink."
+    used, u, nxt = ink.get("used_ml"), ink.get("unclog_ml"), ink.get("next_ml")
+    text = (f"{ul_words(used)} pushed by the pump so far in this job" if used is not None
+            else "How much ink the pump has pushed in this job could not be worked out")
+    if u is None:
+        text += "; what Unclog pushed could not be worked out."
+    elif u * 1000.0 < 0.005:
+        text += "; Unclog pushed none (no pump move in its file)."
+    else:
+        text += f", {ul_words(u)} of it by Unclog."
+    if nxt is None:
+        return text + f" What pass {pass_no + 1} would push could not be worked out."
+    return text + f" Pass {pass_no + 1} would push {ul_words(nxt)} more."
+
+
+def ink_summary(ink, done, n):
+    """The INK row once a job has ended: the total, a pass that was cut
+    short, and what the passes not run would have pushed."""
+    if not ink:
+        return ""
+    if not ink.get("pump", True):
+        return "The pump was off in this job, so it pushed no ink."
+    used, cut, rest = ink.get("used_ml"), ink.get("cut_ml"), ink.get("rest_ml")
+    passes = f"{done} of {n} pass{'' if n == 1 else 'es'}"
+    if used is None:
+        text = f"How much ink the pump pushed in this job could not be worked out ({passes} finished)"
+    else:
+        text = f"{ul_words(used)} pushed by the pump in {passes} (not measured on the plate)"
+    if ink.get("cut"):
+        text += (f", plus at most {ul_words(cut)} in the pass that was cut short" if cut is not None
+                 else ", plus an unknown part of the pass that was cut short")
+    left = n - done - (1 if ink.get("cut") else 0)
+    if left > 0 and rest is not None:
+        text += f". The {left} pass{'' if left == 1 else 'es'} not run would have pushed {ul_words(rest)} more"
+    return text + "."
 
 
 # =========================
@@ -1051,9 +1185,10 @@ def build_proposal(m, job, cfg, fits=None):
             the job started with), angle (degrees used in this pass),
             history (earlier passes: angle, spot, unclog_before),
             known_changes (sizes of the wet spots seen so far),
-            unclog_before (Unclog ran before this pass)
+            unclog_before (Unclog ran before this pass),
+            ink (optional, see ink_line(): what the pump has pushed)
     fits -- fits(total_x, total_y) -> None or words: the bed guard
-    Returns a dict; 'saw', 'wants', 'why', 'warn' are the texts, 'step',
+    Returns a dict; 'saw', 'wants', 'why', 'warn', 'ink' are the texts, 'step',
     'total', 'angle_to', 'unclog' are what Approve would do, 'changes' is
     False when there is nothing to approve, 'history' / 'known_changes' are
     the job's lists with this pass added."""
@@ -1073,13 +1208,15 @@ def build_proposal(m, job, cfg, fits=None):
     doubt = centre_doubt(m, cfg)
     if e is not None:
         dist = math.hypot(*e)
-        if dist <= cfg["dead_band_mm"]:
+        if doubt:       # shown, but not acted on: one line, without the way to centre it
+            where = (f"on the middle (off by {dist:.2f} mm)" if dist <= cfg["dead_band_mm"]
+                     else f"about {dist:.2f} mm off the middle")
+            saw.append(f"Centre: {where}; not used to move the path: {doubt}.")
+        elif dist <= cfg["dead_band_mm"]:
             saw.append(f"Centre: on the middle (off by {dist:.2f} mm).")
         else:
-            saw.append(f"Centre: the spray lands {dist:.2f} mm off the middle of the opening; "
-                       f"to centre it the path would move {direction_words(*e)}.")
-        if doubt:
-            saw.append(f"This centre reading is not used to move the path: {doubt}.")
+            saw.append(f"Centre: the spray lands {dist:.2f} mm off the middle; centring it takes "
+                       f"{direction_words(*e)}.")
     else:
         saw.append(f"Centre: can't tell - {m.get('centre_why') or 'no reading'}.")
     found, of = m.get("pictures") or (0, 0)
@@ -1094,21 +1231,22 @@ def build_proposal(m, job, cfg, fits=None):
 
     out = {"pass_no": k, "passes": n, "last": last, "spot": spot, "saw": saw, "centre": e,
            "step": (0.0, 0.0), "total": total, "angle_from": job["angle"], "angle_to": job["angle"],
-           "unclog": False, "changes": False, "wants": "", "why": "", "warn": "",
+           "unclog": False, "changes": False, "wants": "", "why": "", "warn": "", "ink": "",
            "history": history, "known_changes": known, "recording": m.get("path"), "seconds": m.get("seconds")}
 
     # ---- warnings: the pump pushes ink whether or not it arrives ----
     if spot == NONE:
-        out["warn"] = ("No ink was seen on this pass. The pump pushes ink on every pass whether or not it comes "
-                       "out, so do not simply continue: check the brush.")
+        out["warn"] = ("No ink seen on this pass, but the pump pushed all the same. Do not simply continue: "
+                       "check the brush.")
     elif spot == UNKNOWN:
-        out["warn"] = ("Ink could not be confirmed on this pass. The pump keeps pushing on every pass: look at "
-                       "the sample yourself before you continue.")
+        out["warn"] = ("Ink could not be confirmed on this pass, and the pump keeps pushing. Look at the sample "
+                       "before you continue.")
     elif spot == FAINT:
         out["warn"] = "The wet spot is weak. Watch the next pass."
     if last:
         out["wants"] = "Nothing: this was the last pass."
         out["why"] = "The job is finished."
+        out["ink"] = ink_line(job.get("ink"), spot, k, True)
         return out
 
     # ---- path centre ----
@@ -1123,7 +1261,8 @@ def build_proposal(m, job, cfg, fits=None):
                     f"{_total_words(plan['total'])} (limit {cfg['max_total_mm']:g} mm).")
     else:
         why = "the centre reading is not sure enough (see above)" if (doubt and e is not None) else plan["why"]
-        whys.append(f"Path not moved: {why}. The path centre stays {_total_words(total)}.")
+        whys.append(f"Path not moved: {why}. " + ("No shift is in use." if math.hypot(*total) < 0.005 else
+                                                   f"The path centre stays {_total_words(total)}."))
 
     # ---- trigger angle / Unclog, by the lab's rules ----
     adv = advise_angle(history, cfg)
@@ -1133,6 +1272,7 @@ def build_proposal(m, job, cfg, fits=None):
     elif adv["action"] == "unclog":
         out["unclog"] = True
         out["angle_to"] = adv["to"] if adv["to"] is not None else job["angle"]
+        wants = [w.replace("shift the next pass", "shift it") for w in wants]
         wants.insert(0, "run Unclog before the next pass" + (f", then spray at {out['angle_to']:g} degrees"
                                                              if out["angle_to"] != job["angle"] else ""))
     whys.append(adv["why"])
@@ -1143,6 +1283,7 @@ def build_proposal(m, job, cfg, fits=None):
     else:
         out["wants"] = "No change: run the next pass like this one."
     out["why"] = " ".join(whys)
+    out["ink"] = ink_line(job.get("ink"), spot, k, False, out["unclog"])
     return out
 
 
@@ -1154,15 +1295,13 @@ def centre_doubt(m, cfg):
     how, cc = m.get("how"), m.get("cross_check_mm")
     if how == "circle finder":
         if not cfg["circle_finder_may_shift"]:
-            return ("only the circle finder found the opening, and alone it is too coarse (up to 1 mm off on the "
-                    "test recordings)")
+            return "only the circle finder found the opening (alone it is too coarse)"
         return ""
     if how == "tracker" and cfg["require_cross_check"]:
         if cc is None:
-            return "the circle finder could not confirm where the tracker put the opening"
+            return "the circle finder could not confirm the tracker"
         if cc > cfg["cross_check_mm"]:
-            return (f"tracker and circle finder put the opening {cc:.2f} mm apart (more than "
-                    f"{cfg['cross_check_mm']:g} mm): on a plate that looks new to it the tracker can be off")
+            return f"tracker and circle finder are {cc:.2f} mm apart (limit {cfg['cross_check_mm']:g} mm)"
     return ""
 
 
@@ -1173,11 +1312,13 @@ def _total_words(total):
 
 
 def proposal_lines(p):
-    """The card as (kind, text) rows; kind is 'head', 'saw', 'wants', 'why'
-    or 'warn'. Also what is written to the log file."""
+    """The card as (kind, text) rows; kind is 'head', 'saw', 'wants', 'why',
+    'warn' or 'ink'. Also what is written to the log file."""
     rows = [("head", f"After pass {p['pass_no']} of {p['passes']}")]
     if p["warn"]:
         rows.append(("warn", p["warn"]))        # first, so that it is never below the edge of the card
+    if p.get("ink"):
+        rows.append(("ink", p["ink"]))          # then the ink: every pass spends some
     rows += [("saw", t) for t in p["saw"]]
     rows.append(("wants", p["wants"]))
     rows.append(("why", p["why"]))
@@ -1333,29 +1474,33 @@ class Controller:
         card = ctk.CTkFrame(tab, border_width=1, border_color="gray40", fg_color="gray14")
         card.grid(row=3, column=0, columnspan=2, padx=6, pady=(0, 4), sticky="ew")
         card.grid_columnconfigure(0, weight=1)
-        self.card = ctk.CTkTextbox(card, width=392, height=232, wrap="word", font=small, fg_color="gray14",
+        self.card = ctk.CTkTextbox(card, width=392, height=238, wrap="word", font=small, fg_color="gray14",
                                    activate_scrollbars=True)
         self.card.grid(row=0, column=0, padx=4, pady=(4, 0), sticky="ew")
         for tag, colour in (("head", "#ffffff"), ("saw", "#d8d8d8"), ("wants", "#7fd1ff"), ("why", "#b9b9b9"),
-                            ("warn", "#ffb347"), ("label", "#8f8f8f")):
+                            ("warn", "#ffb347"), ("ink", "#c9a6ff"), ("label", "#8f8f8f")):
             self.card.tag_config(tag, foreground=colour)
         buttons = ctk.CTkFrame(card, fg_color="transparent")
         buttons.grid(row=1, column=0, padx=4, pady=4, sticky="ew")
-        self.approve_button = ctk.CTkButton(buttons, text="Approve", width=150, height=30, font=small,
+        self.approve_button = ctk.CTkButton(buttons, text="Approve", width=150, height=28, font=small,
                                             command=self._guard(self._on_approve, "Approve"))
         self.approve_button.grid(row=0, column=0, padx=(0, 4))
-        self.unchanged_button = ctk.CTkButton(buttons, text="Run unchanged", width=150, height=30, font=small,
+        self.unchanged_button = ctk.CTkButton(buttons, text="Run unchanged", width=150, height=28, font=small,
                                               fg_color="#2e6b8a", hover_color="#1f4d63",
                                               command=self._guard(self._on_unchanged, "Run unchanged"))
         self.unchanged_button.grid(row=0, column=1, padx=(0, 4))
-        self.stop_button = ctk.CTkButton(buttons, text="Stop job", width=78, height=30, font=small,
+        self.stop_button = ctk.CTkButton(buttons, text="Stop job", width=78, height=28, font=small,
                                          fg_color="#555555", hover_color="#3d3d3d",
                                          command=self._guard(self._on_stop, "Stop job"))
         self.stop_button.grid(row=0, column=2)
+        self._rows = []
+        self._button_look = {b: (b.cget("fg_color"), b.cget("hover_color"))
+                             for b in (self.approve_button, self.unchanged_button)}
+        self._plain_look = ("#555555", "#3d3d3d")        # the grey of Stop job
 
         ctk.CTkLabel(tab, text="Past proposals and what was chosen (newest first):", font=ctk.CTkFont(size=11),
                      anchor="w").grid(row=4, column=0, columnspan=2, padx=10, sticky="w")
-        self.history = ctk.CTkTextbox(tab, width=400, height=56, wrap="word", font=ctk.CTkFont(size=11))
+        self.history = ctk.CTkTextbox(tab, width=400, height=52, wrap="word", font=ctk.CTkFont(size=11))
         self.history.grid(row=5, column=0, columnspan=2, padx=6, pady=(0, 4), sticky="ew")
         self.history.configure(state="disabled")
 
@@ -1389,24 +1534,29 @@ class Controller:
             (self.H.logger.warning if warn else self.H.logger.info)(f"[AI] {text}")
 
     def _card_rows(self, rows):
-        names = {"saw": "SAW  ", "wants": "WANTS  ", "why": "WHY  ", "warn": "WARNING  "}
+        names = {"saw": "SAW  ", "wants": "WANTS  ", "why": "WHY  ", "warn": "WARNING  ", "ink": "INK  "}
+        self._rows = list(rows)
         box = self.card
         box.configure(state="normal")
         box.delete("1.0", "end")
         before = None
-        for kind, text in rows:
+        for i, (kind, text) in enumerate(rows):
             if kind in names:
                 box.insert("end", names[kind] if kind != before else "- ", "label")
-            box.insert("end", text + "\n", kind)
+            box.insert("end", text + ("\n" if i < len(rows) - 1 else ""), kind)
             before = kind
         box.configure(state="disabled")
         box.see("1.0")
 
-    def _set_buttons(self, approve=None, unchanged=None, stop=False):
-        """Button texts; None = greyed out."""
+    def _set_buttons(self, approve=None, unchanged=None, stop=False, plain=False):
+        """Button texts; None = greyed out. plain=True gives Approve and Run
+        unchanged the grey of Stop job: after a pass with no ink seen, or one
+        that could not be judged, no button that spends ink may look like the
+        one to press."""
         for button, text, idle in ((self.approve_button, approve, "Approve"),
                                    (self.unchanged_button, unchanged, "Run unchanged")):
-            button.configure(text=text or idle, state="normal" if text else "disabled")
+            fg, hover = self._plain_look if plain else self._button_look[button]
+            button.configure(text=text or idle, state="normal" if text else "disabled", fg_color=fg, hover_color=hover)
         self.stop_button.configure(state="normal" if stop else "disabled")
 
     def _remember(self, text):
@@ -1551,7 +1701,10 @@ class Controller:
         self.job = {"passes": passes, "n": n, "k": 1, "done": 0, "total": (0.0, 0.0), "angle": angle, "angle0": angle,
                     "snapshot": H._current_gen_snapshot(), "snapshot0": H._current_gen_snapshot(),
                     "history": [], "known": [], "unclog_before": False, "last_end": None,
-                    "t_request": 0.0, "gcode": "", "run_log": None}
+                    "t_request": 0.0, "gcode": "", "run_log": None,
+                    # ink: mL pushed in the finished passes (None = not known), mL of the pass file now sent,
+                    # and whether that pass has begun and not finished
+                    "ink_used": 0.0, "ink_pass": None, "ink_open": False}
         self.pending = None
         self.switch.configure(state="disabled")
         self._set_buttons()
@@ -1584,6 +1737,7 @@ class Controller:
             H.logger.debug("[AI] preview not updated", exc_info=True)
         with open(H.path_file, "r", encoding="utf-8", errors="replace") as f:
             job["gcode"] = f.read()
+        job["ink_pass"], job["ink_open"] = self._file_ink_ml(job["gcode"]), False
         job["t_request"] = time.time()
         job["run_log"] = None
         self.phase = "starting"
@@ -1609,9 +1763,102 @@ class Controller:
         finally:
             H.NUM_PASSES = passes_setting
 
+    # ---------- ink: what the pump pushes ----------
+    def _pump_on(self):
+        try:
+            return bool(self.H.PUMP_ENABLED_VAR.get())
+        except Exception:
+            return True
+
+    def _file_ink_ml(self, text):
+        """mL the pump pushes in a job file: the pump (Z) moves written in
+        it, with the host's syringe setting. None when it cannot be worked out."""
+        try:
+            if not self._pump_on():
+                return 0.0
+            return gcode_pump_mm(text) / self.H.pump_params()["mm_per_ml"]
+        except Exception:
+            self.H.logger.debug("[AI] ink of a file not worked out", exc_info=True)
+            return None
+
+    def _pass_ink_ml(self, paths):
+        """mL the pump would push in ONE pass with these paths, from the
+        host's own pump calculation (the one write_gcode() uses), in either
+        pump mode. None when it cannot be worked out."""
+        H = self.H
+        try:
+            if not self._pump_on():
+                return 0.0
+            pp = H.pump_params()
+            passes_setting = H.NUM_PASSES
+            H.NUM_PASSES = 1        # as in _write_pass(): these paths are one pass
+            try:
+                plan = H.pump_ratios_per_pass(paths, pp)
+            finally:
+                H.NUM_PASSES = passes_setting
+            return sum(abs(q["k"]) * q["length_mm"] for q in plan) / pp["mm_per_ml"]
+        except Exception:
+            H.logger.debug("[AI] ink of a pass not worked out", exc_info=True)
+            return None
+
+    def _unclog_ink_ml(self):
+        """mL the pump would push during Unclog with its present settings:
+        the host's own writer makes the file (in the temporary folder, removed
+        again) and its pump moves are counted. None when that cannot be done."""
+        H = self.H
+        try:
+            raw = H.unclog_angle_tb.get().strip()
+            angle = H.get_servo_angle() if raw == "" else int(raw)
+            wiggle = int(H.unclog_wiggle_tb.get().strip() or 0)
+            duration = float(H.unclog_time_tb.get().strip())
+            fd, tmp = tempfile.mkstemp(prefix="ai_unclog_", suffix=".gcode")
+            os.close(fd)
+            try:
+                H.write_unclog_gcode(tmp, angle, wiggle, duration)
+                with open(tmp, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            finally:
+                os.remove(tmp)
+            return self._file_ink_ml(text)
+        except Exception:
+            H.logger.debug("[AI] ink of Unclog not worked out", exc_info=True)
+            return None
+
+    def _count_unclog_ink(self):
+        """After an Unclog run: what the file the host sent for it pushed
+        (mL), added to the job's ink. None when the file cannot be read."""
+        H, job = self.H, self.job
+        try:
+            path = os.path.join(os.path.dirname(os.path.abspath(H.__file__)), H.UNCLOG_GCODE)
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                u = self._file_ink_ml(f.read())
+        except Exception:
+            u = None
+        job["ink_used"] = None if u is None or job["ink_used"] is None else job["ink_used"] + u
+        return u
+
+    def _ink(self):
+        """The job's ink so far and what the next pass would push, for ink_line()."""
+        job = self.job
+        k = job["done"]
+        return {"pump": self._pump_on(), "used_ml": job["ink_used"], "this_ml": job["ink_pass"],
+                "next_ml": self._pass_ink_ml(job["passes"][k]) if k < job["n"] else None,
+                "unclog_ml": self._unclog_ink_ml}
+
+    def _ink_at_end(self, job, cut):
+        """The job's ink when it ends, for ink_summary(). cut = a pass had begun and did not finish."""
+        try:
+            first = job["done"] + (1 if cut else 0)
+            rest = [self._pass_ink_ml(ps) for ps in job["passes"][first:]]
+            return {"pump": self._pump_on(), "used_ml": job["ink_used"], "cut": cut, "cut_ml": job["ink_pass"],
+                    "rest_ml": None if any(r is None for r in rest) else sum(rest)}
+        except Exception:
+            return None
+
     def _pass_started(self):
         H, job = self.H, self.job
         self.phase = "pass"
+        job["ink_open"] = True
         note = (f"AI controller: pass {job['k']} of {job['n']}, path centre {_total_words(job['total'])}, "
                 f"trigger {job['angle']:g} deg")
         try:
@@ -1639,9 +1886,11 @@ class Controller:
                     self._end_job(f"Unclog ended early ({REASON_WORDS.get(reason, reason)})")
             else:
                 job["unclog_before"] = True
+                self._count_unclog_ink()
                 self._remember("Unclog was run by hand while the job waited.")
             return
         if self.phase in ("starting", "pass"):
+            job["ink_open"] = True       # a run ended: its pass had begun, even if the clock had not seen it yet
             if reason == "completed":
                 self._pass_done()
             else:
@@ -1662,6 +1911,9 @@ class Controller:
         job = self.job
         job["done"] = job["k"]
         job["last_end"] = time.time()
+        job["ink_open"] = False
+        job["ink_used"] = (None if job["ink_used"] is None or job["ink_pass"] is None
+                           else job["ink_used"] + job["ink_pass"])
         self.phase = "reading"
         self._status(f"Pass {job['k']} of {job['n']} is done. Looking for its recording...")
         args = {"k": job["k"], "t_from": job["t_request"], "t_to": job["last_end"], "gcode": job["gcode"],
@@ -1708,7 +1960,7 @@ class Controller:
         fits = (lambda tx, ty: H._path_off_bed(shifted_paths(nxt, tx, ty))) if nxt is not None else None
         p = build_proposal(m, {"pass_no": k, "passes": n, "total": job["total"], "angle": job["angle"],
                                "history": job["history"], "known_changes": job["known"],
-                               "unclog_before": job["unclog_before"]}, self.cfg, fits)
+                               "unclog_before": job["unclog_before"], "ink": self._ink()}, self.cfg, fits)
         job["history"], job["known"], job["unclog_before"] = p["history"], p["known_changes"], False
         self.pending = p
         rows = proposal_lines(p)
@@ -1725,7 +1977,8 @@ class Controller:
         approve = None
         if p["changes"]:
             approve = "Approve: run Unclog" if p["unclog"] else f"Approve, run pass {k + 1}"
-        self._set_buttons(approve=approve, unchanged=f"Run pass {k + 1} unchanged", stop=True)
+        self._set_buttons(approve=approve, unchanged=f"Run pass {k + 1} unchanged", stop=True,
+                          plain=p["spot"] in (NONE, UNKNOWN))
         self._status(f"Pass {k} of {n} is done. The proposal for pass {k + 1} waits for your answer; nothing is "
                      "sent until you press a button.", warn=bool(p["warn"]))
 
@@ -1809,13 +2062,17 @@ class Controller:
         job["unclog_before"] = True
         job["last_end"] = time.time()
         k, n = job["done"], job["n"]
-        self.pending = {"after_unclog": True, "pass_no": k, "passes": n, "spot": UNKNOWN, "wants": "", "warn": ""}
+        pushed = self._count_unclog_ink()         # first: it adds to the job's ink
+        ink = dict(self._ink(), unclog_ml=pushed)
+        self.pending = {"after_unclog": True, "pass_no": k, "passes": n, "spot": UNKNOWN, "wants": "", "warn": "",
+                        "ink": ink_after_unclog(ink, k)}
         self._card_rows([("head", f"Unclog finished (after pass {k} of {n})"),
+                         ("ink", self.pending["ink"]),
                          ("wants", f"Run pass {k + 1} at {job['angle']:g} degrees, path centre "
                                    f"{_total_words(job['total'])}."),
                          ("why", "Unclog was run. The next pass shows whether the wet spot is back.")])
         self.phase = "proposal"
-        self._set_buttons(approve=f"Run pass {k + 1}", stop=True)
+        self._set_buttons(approve=f"Run pass {k + 1}", stop=True, plain=True)   # the wet spot is not back yet
         self._remember("Unclog finished.")
         self._show_tab()
         self._status(f"Unclog finished. Pass {k + 1} waits for your answer.")
@@ -1825,10 +2082,14 @@ class Controller:
         H, job = self.H, self.job
         if job is None:
             return
+        cut = bool(job["ink_open"]) or (self.phase == "starting" and bool(H._run_active))
+        ink = ink_summary(self._ink_at_end(job, cut), job["done"], job["n"])
         self.token += 1                      # anything still on its way is dropped
         self.job, self.phase = None, "idle"
         self._set_buttons()
         text = f"JOB ENDED: {why}. Passes run: {job['done']} of {job['n']}."
+        if ink:
+            text += f" Ink: {ink}"
         if math.hypot(*job["total"]) >= 0.005:
             text += " The path centre is back where the job started (the work home was never changed)."
         if job["angle"] != job["angle0"]:
@@ -1837,6 +2098,8 @@ class Controller:
         self._status(f"Job ended: {why}. Passes run: {job['done']} of {job['n']}.", warn=not ok)
         if not keep_card:
             self._card_rows([("label", text)])
+        elif ink and any(kind == "ink" for kind, _ in self._rows):
+            self._card_rows([(kind, ink if kind == "ink" else row) for kind, row in self._rows])   # the job's total
         H._last_generated_params = None      # whatever happens next, a later Start writes the whole job afresh
         self.restore = {"snapshot": job["snapshot"], "until": time.time() + 60.0, "local": False}
         try:
@@ -1925,7 +2188,8 @@ class Controller:
                     self.phase = "proposal"
                     p = self.pending or {}
                     self._set_buttons(approve="Approve: run Unclog" if p.get("unclog") else None,
-                                      unchanged=f"Run pass {job['done'] + 1} unchanged", stop=True)
+                                      unchanged=f"Run pass {job['done'] + 1} unchanged", stop=True,
+                                      plain=p.get("spot") in (NONE, UNKNOWN))
                     self._status("Unclog did not start (the log box says why). Choose again.", warn=True)
             elif self.phase == "delay" and time.time() >= job["delay_until"]:
                 self._start_pass()
