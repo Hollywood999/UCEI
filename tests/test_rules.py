@@ -207,7 +207,9 @@ class Proposals(unittest.TestCase):
             p = ai.build_proposal(reading(centre=(-0.9, 0.0), **kw), job(), CFG)
             self.assertEqual(p["step"], (0.0, 0.0), kw)
             self.assertIn("not used to move the path", " ".join(p["saw"]))
-            self.assertIn("0.90 mm left", " ".join(p["saw"]))
+            self.assertIn("0.90 mm off the middle", " ".join(p["saw"]))      # how far, but no direction to act on
+            self.assertNotIn("0.90 mm left", " ".join(p["saw"]))
+            self.assertEqual(tuple(p["centre"]), (-0.9, 0.0))                  # the reading itself is kept for the log
         p = ai.build_proposal(reading(centre=(-0.9, 0.0), how="tracker", cc=0.3), job(), CFG)
         self.assertNotEqual(p["step"], (0.0, 0.0))
 
@@ -282,6 +284,97 @@ class Matching(unittest.TestCase):
         self.assertIn("does not exist", words)
         d = self.make("12-00-00_raster", time.time(), final=False)
         self.assertFalse(ai.recording_finished(d))
+
+
+UL = "\u00b5L"
+
+
+def ink(used=0.036, this=0.018, nxt=0.018, **more):
+    return dict({"pump": True, "used_ml": used, "this_ml": this, "next_ml": nxt}, **more)
+
+
+class Ink(unittest.TestCase):
+    """The INK row: what the pump pushed, never what was seen to land."""
+
+    def test_pump_travel_of_a_file(self):
+        text = ("G21\nG90\nM92 Z400.000\nM203 Z5.00\nM201 Z100\nG28 X Y\nG92 Z0\nG0 X10 Y10 F800\n"
+                "G1 X11 Y10 Z-0.1000 E1 F200\nG1 X12 Y10 Z-0.2500 E2 F200 ; Z9 in a comment\nG1 X13 Y10 E3 F200\n"
+                "G91\nG1 Z0.05 F3\nG90\nG92 Z0\nG1 X14 Y10 Z0.2 E4 F200\n")
+        self.assertAlmostEqual(ai.gcode_pump_mm(text), 0.1 + 0.15 + 0.05 + 0.2)
+        self.assertEqual(ai.gcode_pump_mm("G21\nG90\nM280 P0 S0\nG28 X Y\nM106 P0 S255\nG4 P500\nM280 P0 S38\n"), 0.0)
+        self.assertEqual(ai.gcode_pump_mm(""), 0.0)
+
+    def test_microlitres(self):
+        self.assertEqual(ai.ul_words(0.018), f"18.0 {UL}")
+        self.assertEqual(ai.ul_words(0.00977), f"9.8 {UL}")
+        self.assertEqual(ai.ul_words(0.00035), f"0.35 {UL}")
+        self.assertEqual(ai.ul_words(0.5), f"500 {UL}")
+        self.assertEqual(ai.ul_words(0.0), f"0 {UL}")
+
+    def test_wording(self):
+        seen = ai.ink_line(ink(), ai.SEEN, 2, False)
+        self.assertEqual(seen, f"36.0 {UL} pushed by the pump so far in this job (pushed, not measured on the plate). "
+                               f"Pass 3 would push 18.0 {UL} more.")
+        dry = ai.ink_line(ink(0.054), ai.NONE, 3, False)
+        self.assertIn(f"54.0 {UL} pushed by the pump so far in this job; the 18.0 {UL} of this pass left no wet spot.", dry)
+        self.assertIn(f"Pass 4 would push 18.0 {UL} more.", dry)
+        self.assertIn("landed could not be seen", ai.ink_line(ink(), ai.UNKNOWN, 2, False))
+        last = ai.ink_line(ink(0.09), ai.SEEN, 5, True)
+        self.assertIn(f"90.0 {UL}", last)
+        self.assertNotIn("would push", last)
+        self.assertEqual(ai.ink_line(None, ai.SEEN, 1, False), "")
+        self.assertIn("pump is off", ai.ink_line(ink(pump=False), ai.SEEN, 1, False))
+
+    def test_an_amount_that_is_not_known_is_said_so(self):
+        self.assertIn("could not be worked out", ai.ink_line(ink(used=None), ai.SEEN, 2, False))
+        self.assertIn("What pass 3 would push could not be worked out", ai.ink_line(ink(nxt=None), ai.SEEN, 2, False))
+        self.assertIn("What Unclog pushes could not be worked out",
+                      ai.ink_line(ink(unclog_ml=None), ai.NONE, 2, False, True))
+        self.assertIn("at most", ai.ink_summary(ink(cut=True, cut_ml=0.018, rest_ml=0.018), 2, 4))
+        self.assertIn("unknown part", ai.ink_summary(ink(cut=True, cut_ml=None, rest_ml=None), 2, 4))
+
+    def test_unclog(self):
+        none = ai.ink_line(ink(unclog_ml=lambda: 0.0), ai.NONE, 4, False, True)
+        self.assertIn("Unclog pushes none (no pump move in its file). Pass 5 after it would push", none)
+        self.assertIn(f"Unclog would push 250 {UL}.", ai.ink_line(ink(unclog_ml=0.25), ai.NONE, 4, False, True))
+        self.assertNotIn("Unclog", ai.ink_line(ink(unclog_ml=0.25), ai.NONE, 4, False))
+        after = ai.ink_after_unclog(ink(0.072, unclog_ml=0.0), 4)
+        self.assertEqual(after, f"72.0 {UL} pushed by the pump so far in this job; Unclog pushed none (no pump move in "
+                                f"its file). Pass 5 would push 18.0 {UL} more.")
+
+    def test_end_of_a_job(self):
+        s = ai.ink_summary(ink(0.054, rest_ml=0.036), 3, 5)
+        self.assertEqual(s, f"54.0 {UL} pushed by the pump in 3 of 5 passes (not measured on the plate). "
+                            f"The 2 passes not run would have pushed 36.0 {UL} more.")
+        self.assertNotIn("not run", ai.ink_summary(ink(0.09, rest_ml=0.0), 5, 5))
+
+    def test_the_card_has_the_row_right_after_the_warning(self):
+        p = ai.build_proposal(reading(z=0.8), dict(job(k=2, known=(1.0,), history=hist((29, ai.SEEN))), ink=ink()), CFG)
+        self.assertEqual(p["spot"], ai.NONE)
+        self.assertEqual([kind for kind, _ in ai.proposal_lines(p)][:3], ["head", "warn", "ink"])
+        self.assertIn("left no wet spot", p["ink"])
+        p = ai.build_proposal(reading(centre=(0.0, 0.0)), dict(job(), ink=ink()), CFG)
+        self.assertEqual([kind for kind, _ in ai.proposal_lines(p)][:2], ["head", "ink"])
+        self.assertIn("not measured on the plate", p["ink"])
+        p = ai.build_proposal(reading(centre=(0.0, 0.0)), job(), CFG)           # without the figures: no row
+        self.assertNotIn("ink", [kind for kind, _ in ai.proposal_lines(p)])
+
+    def test_dry_passes_before_unclog_is_proposed(self):
+        """What the lab's order (raise the angle, then Unclog) can cost at worst when every raise is approved:
+        with the standard settings four dry passes are run, each pushing a whole pass of ink, before Unclog
+        is proposed. This test only counts them; it changes no rule."""
+        def dry_passes(start):
+            history, angle, n = hist((start, ai.SEEN)), start, 0
+            while True:
+                history = history + hist((angle, ai.NONE))
+                n += 1
+                a = ai.advise_angle(history, CFG)
+                if a["action"] == "unclog":
+                    return n, [h["angle"] for h in history[1:]]
+                self.assertEqual(a["action"], "raise")
+                angle = a["to"]
+        self.assertEqual(dry_passes(29), (4, [29, 31, 33, 35]))
+        self.assertEqual(dry_passes(37), (2, [37, 39]))              # the upper limit of 39 degrees comes first
 
 
 class Settings(unittest.TestCase):

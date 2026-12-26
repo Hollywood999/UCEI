@@ -152,8 +152,11 @@ def proposal_snapshot(ctx):
     ai = ctx.ai
     p = dict(ai.pending or {})
     keep = {k: p.get(k) for k in ("pass_no", "passes", "last", "spot", "saw", "wants", "why", "warn", "step", "total",
-                                  "angle_from", "angle_to", "unclog", "changes", "centre", "after_unclog", "seconds")}
+                                  "angle_from", "angle_to", "unclog", "changes", "centre", "after_unclog", "seconds",
+                                  "ink")}
     keep.update(card=card_text(ai), status=ai.status_var.get(), t=time.time(), n_requests=len(ctx.fake.requests),
+                colours={"approve": ai.approve_button.cget("fg_color"), "unchanged": ai.unchanged_button.cget("fg_color"),
+                         "stop": ai.stop_button.cget("fg_color")},
                 buttons={"approve": [ai.approve_button.cget("text"), str(ai.approve_button.cget("state"))],
                          "unchanged": [ai.unchanged_button.cget("text"), str(ai.unchanged_button.cget("state"))],
                          "stop": [ai.stop_button.cget("text"), str(ai.stop_button.cget("state"))]},
