@@ -86,7 +86,8 @@ class Ctx:
         self.out.setdefault("notes", {})[key] = value
 
     def setup_job(self, shape="Circle", width=14, length=None, units="mm", path="ZigZag", passes=None, spacing=None,
-                  feed=None, delay=None, plume=None, angle=None, work_home=None, pump_mode=None, pump_value=None):
+                  feed=None, delay=None, plume=None, angle=None, work_home=None, pump_mode=None, pump_value=None,
+                  pump_on=None):
         """Fills the pages in the order a person would and lets the controller
         draw the path (Generate/Start then writes the file)."""
         G = self.G
@@ -98,6 +99,8 @@ class Ctx:
                 G[setter]()
         if angle is not None:
             self.type_into(G["servoDegreetb"], angle)
+        if pump_on is not None:
+            G["PUMP_ENABLED_VAR"].set(bool(pump_on))
         if pump_mode is not None:
             G["set_pump_mode"](pump_mode)
         if pump_value is not None:

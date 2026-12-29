@@ -24,8 +24,10 @@ JOB = dict(shape="Circle", width=14, path="ZigZag", passes=3, spacing=1.5, feed=
            work_home=(100, 100))
 INK = 1.4
 TOL = 0.15          # mm: how closely the circle finder reads the generated pictures
-MM_PER_ML = 1000.0 / (math.pi * (14.5 / 2.0) ** 2)      # plunger travel per mL of the standard syringe (BD 10 mL, 14.5 mm)
-UL = "\u00b5L"
+# no unit of volume may appear in anything the AI controller shows or writes: the program's pump volumes are
+# known to be incorrect, so it counts passes and shows no amount
+VOLUME = re.compile(r"\u00b5|\bu[lL]\b|\bm[lL]\b|microlit|millilit|mm3", re.IGNORECASE)
+PUMP_MOVE = r"(?m)^G[01]\b[^;\n]*\bZ"       # the pump is the Z axis of the job files
 GREY = "#555555"    # the colour of Stop job
 
 
@@ -72,21 +74,20 @@ def dist(v):
     return math.hypot(v[0], v[1])
 
 
-def pump_ul(text):
-    """Microlitres a job file pushes: the travel of its pump (Z) moves. Worked out here on its own, not with
-    the code under test."""
-    z, travel = 0.0, 0.0
-    for line in text.splitlines():
-        m = re.match(r"(G92|G0|G1) .*?\bZ(-?[\d.]+)", line)
-        if m and m.group(1) != "G92":
-            travel += abs(float(m.group(2)) - z)
-        if m:
-            z = float(m.group(2))
-    return travel / MM_PER_ML * 1000.0
-
-
-def ul_in(text):
-    return [float(v) for v in re.findall(r"([\d.]+) \u00b5L", text)]
+def ai_texts(res):
+    """Everything the AI controller showed or wrote in a run: cards, status lines, the list of past proposals,
+    its own log file, its lines in the program's log and its notes in the run log."""
+    out = []
+    for p in res.get("proposals", []):
+        for card in (p, p.get("after_unclog_card") or {}):
+            out += [str(card.get(k) or "") for k in ("card", "ink", "status", "warn", "wants", "why")]
+            out += [str(b[0]) for b in (card.get("buttons") or {}).values()]
+    n = res.get("notes", {})
+    out += list(n.get("records") or []) + [str(n.get("final_card") or ""), str(n.get("final_status") or "")]
+    out += [line for line in str(n.get("ai_log") or "").splitlines() if " recording " not in line]
+    out += [line for line in res.get("log", []) if "[AI]" in line]
+    out += [str(row.get("comments") or "") for row in n.get("run_rows") or []]
+    return out
 
 
 @unittest.skipUnless(common.have_display() and common.have_cv(), "needs a display and OpenCV")
@@ -106,6 +107,8 @@ class Flow(unittest.TestCase):
         self.assertNotIn("[AI] error", log)
         for p in res.get("proposals", []):
             self.assertEqual(p.get("posts_while_waiting", []), [], "something was sent while a proposal waited")
+        for text in ai_texts(res):
+            self.assertIsNone(VOLUME.search(text), text)            # in every run: no volume is shown or written
         return res
 
     def common_end(self, res, full_back=True):
@@ -215,56 +218,63 @@ class Flow(unittest.TestCase):
         text = "\n".join(res["notes"]["records"])
         self.assertIn("YOU CHOSE: STOP", text)
         self.assertIn("you stopped it after pass 1; the remaining 2 pass(es) were not run", text)
-        # the ink: what the one pass pushed, and what the two passes not run would have pushed
-        one = pump_ul(pass_uploads(res)[0]["text"])
+        # the ink: one pass sprayed, the two that were not run spent none
         end = next(r for r in res["notes"]["records"] if "JOB ENDED" in r)
-        self.assertIn("in 1 of 3 passes (", end)
-        self.assertIn("The 2 passes not run would have pushed", end)
-        self.assertAlmostEqual(ul_in(end)[0], one, delta=0.06)
-        self.assertAlmostEqual(ul_in(end)[1], 2 * one, delta=0.06)
-        self.assertIn("The 2 passes not run would have pushed", res["notes"]["final_card"])    # and on the card
+        self.assertIn("Ink: 1 of 3 passes sprayed, with a wet spot seen. The 2 passes not run spent no ink.", end)
+        self.assertIn("The 2 passes not run spent no ink.", res["notes"]["final_card"])        # and on the card
         self.common_end(res)
 
     # ---------- ink on the card ----------
-    def test_ink_row_is_what_the_files_push(self):
-        """Flow rate mode (mL/h). "So far" is the pump travel in the pass files really sent; "would push" is
-        what the next file then really pushed; the controller's own run log has the same amounts."""
+    def test_ink_row_counts_the_passes(self):
         res = self.run_flow([dict(e0_mm=(-0.9, 0.4), ink=INK)], answers=["approve", "unchanged"])
-        P, files = res["proposals"], pass_uploads(res)
-        pushed = [pump_ul(f["text"]) for f in files]
-        self.assertEqual(len(pushed), 3)
-        self.assertGreater(min(pushed), 5.0)
+        P = res["proposals"]
+        self.assertEqual(len(pass_uploads(res)), 3)
         for i, p in enumerate(P):
             self.assertIn("INK  ", p["card"])
-            self.assertIn("pushed by the pump so far in this job (pushed, not measured on the plate)", p["ink"])
-            nums = ul_in(p["ink"])
-            self.assertAlmostEqual(nums[0], sum(pushed[:i + 1]), delta=0.06)
-            self.assertAlmostEqual(nums[1], pushed[i + 1], delta=0.06)
-            self.assertIn(f"Pass {i + 2} would push", p["ink"])
+            self.assertIn(p["ink"], p["card"].replace("\n", " "))
             self.assertNotEqual(p["colours"]["approve"], GREY)          # ink seen: the usual buttons
             self.assertNotEqual(p["colours"]["unchanged"], GREY)
-        logged = [float(r["pump_volume_ml"]) * 1000.0 for r in res["notes"]["run_rows"] if str(r.get("num_passes")) == "1"]
-        self.assertEqual(len(logged), 3)
-        for a, b in zip(logged, pushed):
-            self.assertAlmostEqual(a, b, delta=0.01)
+        self.assertEqual(P[0]["ink"], "1 pass sprayed so far, with a wet spot seen. Pass 2 spends ink again.")
+        self.assertEqual(P[1]["ink"], "2 passes sprayed so far, the last one with a wet spot seen. Pass 3 spends ink again.")
+        self.assertEqual(len(P), 2)                                     # the last pass has nothing to answer
         end = next(r for r in res["notes"]["records"] if "JOB ENDED" in r)
-        self.assertIn("in 3 of 3 passes (", end)
-        self.assertAlmostEqual(ul_in(end)[0], sum(pushed), delta=0.06)
+        self.assertIn("Ink: 3 of 3 passes sprayed, the last one with a wet spot seen.", end)
         self.assertNotIn("not run", end)
-        self.assertIn("pushed by the pump in 3 of 3 passes (not measured on the plate)", res["notes"]["final_card"])
+        self.assertIn("3 of 3 passes sprayed, the last one with a wet spot seen.", res["notes"]["final_card"].replace("\n", " "))
+        # the run log of the program still gets one row per pass from the program itself; the AI's note in it
+        # names the pass, the path centre and the trigger, and nothing of the pump
+        notes = [str(r.get("comments") or "") for r in res["notes"]["run_rows"] if str(r.get("num_passes")) == "1"]
+        self.assertEqual(len(notes), 3)
+        for note in notes:
+            self.assertIn("AI controller: pass", note)
+            self.assertNotIn("pump", note.lower())
         self.common_end(res)
 
-    def test_ink_row_in_ml_per_pass_mode(self):
-        res = self.run_flow([dict(e0_mm=(-0.9, 0.4), ink=INK)], job(passes=2, pump_mode="mL/pass", pump_value=0.02),
-                            answers=["approve"])
-        p, files = res["proposals"][0], pass_uploads(res)
-        self.assertEqual(len(files), 2)
-        for f in files:
-            self.assertAlmostEqual(pump_ul(f["text"]), 20.0, delta=0.02)
-        self.assertIn(f"20.0 {UL} pushed by the pump so far in this job", p["ink"])
-        self.assertIn(f"Pass 2 would push 20.0 {UL} more.", p["ink"])
+    def test_ink_row_is_the_same_in_both_pump_modes(self):
+        """The card counts passes whatever the pump is set to: nothing of the pump settings reaches it."""
+        rows = []
+        for mode, value in (("mL/h", 5), ("mL/pass", 0.02)):
+            res = self.run_flow([dict(e0_mm=(-0.9, 0.4), ink=INK)], job(passes=2, pump_mode=mode, pump_value=value),
+                                answers=["approve"])
+            files = pass_uploads(res)
+            self.assertEqual(len(files), 2)
+            for f in files:
+                self.assertRegex(f["text"], PUMP_MOVE)                  # the program still drives the pump as it did
+            end = next(r for r in res["notes"]["records"] if "JOB ENDED" in r)
+            rows.append((res["proposals"][0]["ink"], end[end.index("Ink:"):]))
+            self.common_end(res)
+        self.assertEqual(rows[0], rows[1])
+        self.assertEqual(rows[0][0], "1 pass sprayed so far, with a wet spot seen. Pass 2 spends ink again.")
+        self.assertTrue(rows[0][1].startswith("Ink: 2 of 2 passes sprayed, the last one with a wet spot seen."))
+
+    def test_ink_row_with_the_pump_switched_off(self):
+        """The present program has no switch for the pump; the test sets its variable directly. The row then
+        names it and says nothing about ink."""
+        res = self.run_flow([dict(e0_mm=(-0.9, 0.4), ink=INK)], job(passes=2, pump_on=False), answers=["unchanged"])
+        self.assertEqual(len(pass_uploads(res)), 2)
+        self.assertEqual(res["proposals"][0]["ink"], "1 pass run so far; the pump is switched off in the program for this job.")
         end = next(r for r in res["notes"]["records"] if "JOB ENDED" in r)
-        self.assertIn(f"40.0 {UL} pushed by the pump in 2 of 2 passes (not measured on the plate)", end)
+        self.assertIn("Ink: 2 of 2 passes run; the pump is switched off in the program for this job.", end)
         self.common_end(res)
 
     def test_double_clicks_and_start_pressed_three_times(self):
@@ -315,14 +325,10 @@ class Flow(unittest.TestCase):
         self.assertEqual(len(job_posts(res, "start")), 2)
         self.assertIn("E-STOP was pressed", "\n".join(res["notes"]["records"]))
         self.assertIn("Passes run: 1 of 3", "\n".join(res["notes"]["records"]))
-        # ink: pass 2 was cut short, so its amount is an upper bound; pass 3 was never run
+        # ink: pass 2 was cut short, so it may have sprayed; pass 3 was never run
         end = next(r for r in res["notes"]["records"] if "JOB ENDED" in r)
-        one = pump_ul(pass_uploads(res)[0]["text"])
-        self.assertIn("in 1 of 3 passes (", end)
-        self.assertIn("plus at most", end)
-        self.assertIn("The 1 pass not run would have pushed", end)
-        for v in ul_in(end):
-            self.assertAlmostEqual(v, one, delta=0.06)
+        self.assertIn("Ink: 1 of 3 passes sprayed, with a wet spot seen. Pass 2 was cut short: it may have spent part "
+                      "of its ink. The 1 pass not run spent no ink.", end)
         self.common_end(res)
 
     def test_estop_while_a_proposal_waits(self):
@@ -446,22 +452,19 @@ class Flow(unittest.TestCase):
         self.assertTrue(files[2]["n"] < unclog[0]["n"] < files[3]["n"])
         self.assertEqual(len(job_posts(res, "start")), 5 + 1)
         self.assertEqual(res["notes"]["angle_box"], "29")
-        # the ink row: a dry pass is called one, with what it pushed; Unclog itself moves no pump
-        one = pump_ul(files[0]["text"])
-        self.assertIn("not measured on the plate", P[0]["ink"])
-        for i in (1, 2):
-            self.assertIn("of this pass left no wet spot", P[i]["ink"])
-            self.assertAlmostEqual(ul_in(P[i]["ink"])[0], (i + 1) * one, delta=0.06)
-            self.assertAlmostEqual(ul_in(P[i]["ink"])[1], one, delta=0.06)
-        self.assertIn("Pass 3 would push", P[1]["ink"])
-        self.assertNotIn("Unclog", P[1]["ink"])
-        self.assertIn("Unclog pushes none (no pump move in its file). Pass 4 after it would push", P[2]["ink"])
-        self.assertEqual(pump_ul(unclog[0]["text"]), 0.0)                       # the file that was really sent
-        self.assertNotRegex(unclog[0]["text"], r"(?m)^G[01]\b.*\bZ")
+        # the ink row counts the dry passes; Unclog itself moves no pump
+        self.assertEqual(P[0]["ink"], "1 pass sprayed so far, with a wet spot seen. Pass 2 spends ink again.")
+        self.assertEqual(P[1]["ink"], "2 passes sprayed so far, the last 1 with no wet spot seen. Pass 3 spends ink again.")
+        self.assertEqual(P[2]["ink"], "3 passes sprayed so far, the last 2 with no wet spot seen. Unclog has no pump move "
+                                      "in its file; pass 4 after it spends ink again.")
+        self.assertNotRegex(unclog[0]["text"], PUMP_MOVE)                       # true of the file that was really sent
+        for f in files:
+            self.assertRegex(f["text"], PUMP_MOVE)                              # (a pass file has pump moves)
         after = P[2]["after_unclog_card"]
-        self.assertIn("Unclog pushed none (no pump move in its file). Pass 4 would push", after["ink"])
+        self.assertEqual(after["ink"], "3 passes sprayed so far, the last 2 with no wet spot seen. Unclog was run (no pump "
+                                       "move in its file). Pass 4 spends ink again.")
         self.assertIn("INK  ", after["card"])
-        self.assertAlmostEqual(ul_in(after["ink"])[0], 3 * one, delta=0.06)
+        self.assertIn("4 passes sprayed so far, the last one with a wet spot seen.", P[3]["ink"])
         # with no ink seen, no button that spends ink looks like the one to press: all three are the same grey
         self.assertNotEqual(P[0]["colours"]["unchanged"], GREY)
         for card in (P[1], P[2], after):
@@ -479,7 +482,7 @@ class Flow(unittest.TestCase):
         self.assertIn("same colour", p["card"])
         self.assertIn("pump", p["warn"])
         self.assertEqual(p["buttons"]["approve"][1], "disabled")
-        self.assertIn("could not be seen to land", p["ink"])
+        self.assertEqual(p["ink"], "1 pass sprayed so far, with no wet spot confirmed (can't tell). Pass 2 spends ink again.")
         self.assertEqual([p["colours"][b] for b in ("approve", "unchanged", "stop")], [GREY] * 3)
 
     def test_black_on_black(self):
@@ -491,7 +494,7 @@ class Flow(unittest.TestCase):
         self.assertIn("too dark", p["card"])
         self.assertIn("pump", p["warn"])
         self.assertEqual((p["angle_to"], p["unclog"]), (29, False))
-        self.assertIn("could not be seen to land", p["ink"])
+        self.assertEqual(p["ink"], "1 pass sprayed so far, with no wet spot confirmed (can't tell). Pass 2 spends ink again.")
         self.assertEqual(p["colours"]["unchanged"], GREY)            # "Run unchanged" is not the one that stands out
 
     def test_green_on_white(self):

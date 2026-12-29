@@ -5,6 +5,7 @@ import itertools
 import json
 import math
 import os
+import re
 import sys
 import time
 import unittest
@@ -286,82 +287,123 @@ class Matching(unittest.TestCase):
         self.assertFalse(ai.recording_finished(d))
 
 
-UL = "\u00b5L"
-
-
-def ink(used=0.036, this=0.018, nxt=0.018, **more):
-    return dict({"pump": True, "used_ml": used, "this_ml": this, "next_ml": nxt}, **more)
+ON = {"pump": True}
+VOLUME = re.compile(r"\u00b5|\bu[lL]\b|\bm[lL]\b|microlit|millilit|mm3|\bcc\b", re.IGNORECASE)
 
 
 class Ink(unittest.TestCase):
-    """The INK row: what the pump pushed, never what was seen to land."""
-
-    def test_pump_travel_of_a_file(self):
-        text = ("G21\nG90\nM92 Z400.000\nM203 Z5.00\nM201 Z100\nG28 X Y\nG92 Z0\nG0 X10 Y10 F800\n"
-                "G1 X11 Y10 Z-0.1000 E1 F200\nG1 X12 Y10 Z-0.2500 E2 F200 ; Z9 in a comment\nG1 X13 Y10 E3 F200\n"
-                "G91\nG1 Z0.05 F3\nG90\nG92 Z0\nG1 X14 Y10 Z0.2 E4 F200\n")
-        self.assertAlmostEqual(ai.gcode_pump_mm(text), 0.1 + 0.15 + 0.05 + 0.2)
-        self.assertEqual(ai.gcode_pump_mm("G21\nG90\nM280 P0 S0\nG28 X Y\nM106 P0 S255\nG4 P500\nM280 P0 S38\n"), 0.0)
-        self.assertEqual(ai.gcode_pump_mm(""), 0.0)
-
-    def test_microlitres(self):
-        self.assertEqual(ai.ul_words(0.018), f"18.0 {UL}")
-        self.assertEqual(ai.ul_words(0.00977), f"9.8 {UL}")
-        self.assertEqual(ai.ul_words(0.00035), f"0.35 {UL}")
-        self.assertEqual(ai.ul_words(0.5), f"500 {UL}")
-        self.assertEqual(ai.ul_words(0.0), f"0 {UL}")
+    """The INK row counts passes. It never shows a volume: the program's pump volumes are known to be
+    incorrect, so the AI controller reads none and works none out."""
 
     def test_wording(self):
-        seen = ai.ink_line(ink(), ai.SEEN, 2, False)
-        self.assertEqual(seen, f"36.0 {UL} pushed by the pump so far in this job (pushed, not measured on the plate). "
-                               f"Pass 3 would push 18.0 {UL} more.")
-        dry = ai.ink_line(ink(0.054), ai.NONE, 3, False)
-        self.assertIn(f"54.0 {UL} pushed by the pump so far in this job; the 18.0 {UL} of this pass left no wet spot.", dry)
-        self.assertIn(f"Pass 4 would push 18.0 {UL} more.", dry)
-        self.assertIn("could not be seen to land", ai.ink_line(ink(), ai.UNKNOWN, 2, False))
-        last = ai.ink_line(ink(0.09), ai.SEEN, 5, True)
-        self.assertIn(f"90.0 {UL}", last)
-        self.assertNotIn("would push", last)
-        self.assertEqual(ai.ink_line(None, ai.SEEN, 1, False), "")
-        self.assertIn("pump is off", ai.ink_line(ink(pump=False), ai.SEEN, 1, False))
+        S, N, U = ai.SEEN, ai.NONE, ai.UNKNOWN
+        self.assertEqual(ai.ink_line(ON, [S, S], 2, False),
+                         "2 passes sprayed so far, the last one with a wet spot seen. Pass 3 spends ink again.")
+        self.assertEqual(ai.ink_line(ON, [S], 1, False), "1 pass sprayed so far, with a wet spot seen. Pass 2 spends ink again.")
+        self.assertEqual(ai.ink_line(ON, [S, S, N], 3, False),
+                         "3 passes sprayed so far, the last 1 with no wet spot seen. Pass 4 spends ink again.")
+        self.assertEqual(ai.ink_line(ON, [S, N, N], 3, False),
+                         "3 passes sprayed so far, the last 2 with no wet spot seen. Pass 4 spends ink again.")
+        self.assertIn("the last one with a faint wet spot.", ai.ink_line(ON, [S, ai.FAINT], 2, False))
+        self.assertIn("the last one with too large a wet spot.", ai.ink_line(ON, [S, ai.TOO_MUCH], 2, False))
+        last = ai.ink_line(ON, [S, S, N, N, N], 5, True)
+        self.assertEqual(last, "5 passes sprayed so far, the last 3 with no wet spot seen.")
+        self.assertEqual(ai.ink_line(None, [S], 1, False), "")
 
-    def test_an_amount_that_is_not_known_is_said_so(self):
-        self.assertIn("could not be worked out", ai.ink_line(ink(used=None), ai.SEEN, 2, False))
-        self.assertIn("What pass 3 would push could not be worked out", ai.ink_line(ink(nxt=None), ai.SEEN, 2, False))
-        self.assertIn("What Unclog pushes could not be worked out",
-                      ai.ink_line(ink(unclog_ml=None), ai.NONE, 2, False, True))
-        self.assertIn("at most", ai.ink_summary(ink(cut=True, cut_ml=0.018, rest_ml=0.018), 2, 4))
-        self.assertIn("unknown part", ai.ink_summary(ink(cut=True, cut_ml=None, rest_ml=None), 2, 4))
+    def test_passes_that_could_not_be_judged(self):
+        S, N, U = ai.SEEN, ai.NONE, ai.UNKNOWN
+        self.assertEqual(ai.ink_line(ON, [U], 1, False),
+                         "1 pass sprayed so far, with no wet spot confirmed (can't tell). Pass 2 spends ink again.")
+        self.assertIn("2 passes sprayed so far, all with no wet spot confirmed (can't tell).", ai.ink_line(ON, [U, U], 2, False))
+        self.assertIn("3 passes sprayed so far, the last 1 with no wet spot confirmed (can't tell).",
+                      ai.ink_line(ON, [S, S, U], 3, False))
+        self.assertIn("4 passes sprayed so far, the last 3 with no wet spot confirmed (2 with none seen, 1 can't tell).",
+                      ai.ink_line(ON, [S, N, U, N], 4, False))
+        self.assertEqual(ai.dry_run([S, N, U, N]), (3, 2))
+        self.assertEqual(ai.dry_run([N, S]), (0, 0))
+        self.assertEqual(ai.dry_run([]), (0, 0))
+
+    def test_pump_switched_off(self):
+        """The row names it and claims nothing about ink (the present program has no such switch)."""
+        off = {"pump": False}
+        self.assertEqual(ai.ink_line(off, [ai.UNKNOWN, ai.UNKNOWN], 2, False),
+                         "2 passes run so far; the pump is switched off in the program for this job.")
+        self.assertNotIn("spends ink", ai.ink_line(off, [ai.UNKNOWN], 1, False, True))
+        self.assertIn("the pump is switched off", ai.ink_after_unclog(off, [ai.UNKNOWN], 1))
+        self.assertEqual(ai.ink_summary(off, [ai.UNKNOWN], 1, 3),
+                         "1 of 3 passes run; the pump is switched off in the program for this job.")
 
     def test_unclog(self):
-        none = ai.ink_line(ink(unclog_ml=lambda: 0.0), ai.NONE, 4, False, True)
-        self.assertIn("Unclog pushes none (no pump move in its file). Pass 5 after it would push", none)
-        self.assertIn(f"Unclog would push 250 {UL}.", ai.ink_line(ink(unclog_ml=0.25), ai.NONE, 4, False, True))
-        self.assertNotIn("Unclog", ai.ink_line(ink(unclog_ml=0.25), ai.NONE, 4, False))
-        after = ai.ink_after_unclog(ink(0.072, unclog_ml=0.0), 4)
-        self.assertEqual(after, f"72.0 {UL} pushed by the pump so far in this job; Unclog pushed none (no pump move in "
-                                f"its file). Pass 5 would push 18.0 {UL} more.")
+        S, N = ai.SEEN, ai.NONE
+        before = ai.ink_line(ON, [S, N, N, N, N], 5, False, True)
+        self.assertEqual(before, "5 passes sprayed so far, the last 4 with no wet spot seen. Unclog has no pump move in its "
+                                 "file; pass 6 after it spends ink again.")
+        self.assertNotIn("Unclog", ai.ink_line(ON, [S, N], 2, False))
+        after = ai.ink_after_unclog(ON, [S, N, N, N, N], 5)
+        self.assertEqual(after, "5 passes sprayed so far, the last 4 with no wet spot seen. Unclog was run (no pump move in "
+                                "its file). Pass 6 spends ink again.")
 
     def test_end_of_a_job(self):
-        s = ai.ink_summary(ink(0.054, rest_ml=0.036), 3, 5)
-        self.assertEqual(s, f"54.0 {UL} pushed by the pump in 3 of 5 passes (not measured on the plate). "
-                            f"The 2 passes not run would have pushed 36.0 {UL} more.")
-        self.assertNotIn("not run", ai.ink_summary(ink(0.09, rest_ml=0.0), 5, 5))
+        S, N = ai.SEEN, ai.NONE
+        self.assertEqual(ai.ink_summary(ON, [S, S, N], 3, 5),
+                         "3 of 5 passes sprayed, the last 1 with no wet spot seen. The 2 passes not run spent no ink.")
+        self.assertEqual(ai.ink_summary(ON, [S, S, S, S, S], 5, 5), "5 of 5 passes sprayed, the last one with a wet spot seen.")
+        self.assertEqual(ai.ink_summary(ON, [], 0, 3), "0 of 3 passes sprayed. The 3 passes not run spent no ink.")
+        self.assertEqual(ai.ink_summary(ON, [S], 1, 1), "1 of 1 pass sprayed, with a wet spot seen.")
+        # a pass that had begun and did not finish may have sprayed; it is not counted as sprayed or as not run
+        cut = ai.ink_summary(dict(ON, cut=True), [S, S], 2, 4)
+        self.assertEqual(cut, "2 of 4 passes sprayed, the last one with a wet spot seen. Pass 3 was cut short: it may have "
+                              "spent part of its ink. The 1 pass not run spent no ink.")
+        self.assertNotIn("not run", ai.ink_summary(dict(ON, cut=True), [S, S], 2, 3))
+        # the job ended while the last pass's pictures were still being read
+        self.assertEqual(ai.ink_summary(ON, [S], 2, 4), "2 of 4 passes sprayed, the last one not read. "
+                                                        "The 2 passes not run spent no ink.")
+
+    def test_no_volume_in_any_text(self):
+        """No unit of volume, and no digit followed by one, in any INK row or card line."""
+        S, N, U = ai.SEEN, ai.NONE, ai.UNKNOWN
+        texts = []
+        for spots in ([S], [S, N], [S, N, N], [U], [U, U], [S, U, N], [S, ai.FAINT], [S, ai.TOO_MUCH]):
+            for ink in (ON, {"pump": False}):
+                k = len(spots)
+                texts += [ai.ink_line(ink, spots, k, False), ai.ink_line(ink, spots, k, True),
+                          ai.ink_line(ink, spots, k, False, True), ai.ink_after_unclog(ink, spots, k),
+                          ai.ink_summary(ink, spots, k, k + 2), ai.ink_summary(dict(ink, cut=True), spots, k, k + 2)]
+        for z, known, history in ((1.0, (), ()), (0.8, (1.0,), hist((29, S))), (0.8, (1.0,), hist((29, S), (35, N), (35, N)))):
+            p = ai.build_proposal(reading(z=z), dict(job(k=len(history) + 1, known=known, history=history), ink=ON), CFG)
+            texts += [text for _, text in ai.proposal_lines(p)]
+        self.assertGreater(len(texts), 90)
+        for t in texts:
+            self.assertIsNone(VOLUME.search(t), t)
+
+    def test_the_program_reads_no_pump_or_syringe_amount(self):
+        """Of everything the host knows about the pump and the syringe, the AI controller asks one thing:
+        whether the pump is switched on. No setting, calculation, log column or unit of volume is named."""
+        with open(ai.__file__, encoding="utf-8") as f:
+            source = f.read()
+        asked = set(re.findall(r"\bH\.(\w*(?:pump|syringe)\w*)", source, re.IGNORECASE))
+        self.assertEqual(asked, {"PUMP_ENABLED_VAR"})
+        for word in ("pump_params", "pump_ratios", "mm_per_ml", "pump_volume", "pump_flow", "pumpflow", "PUMP_FLOW",
+                     "PUMP_ML", "PUMP_MODE", "syringe_", "SYRINGE", "\u00b5", "\\u00b5", "microlit", "millilit"):
+            self.assertNotIn(word, source, word)
+        self.assertIsNone(re.search(r"\b[um]L\b|_ml\b", source))
+        for gone in ("gcode_pump_mm", "ul_words"):
+            self.assertFalse(hasattr(ai, gone), gone)
 
     def test_the_card_has_the_row_right_after_the_warning(self):
-        p = ai.build_proposal(reading(z=0.8), dict(job(k=2, known=(1.0,), history=hist((29, ai.SEEN))), ink=ink()), CFG)
+        p = ai.build_proposal(reading(z=0.8), dict(job(k=2, known=(1.0,), history=hist((29, ai.SEEN))), ink=ON), CFG)
         self.assertEqual(p["spot"], ai.NONE)
         self.assertEqual([kind for kind, _ in ai.proposal_lines(p)][:3], ["head", "warn", "ink"])
-        self.assertIn("left no wet spot", p["ink"])
-        p = ai.build_proposal(reading(centre=(0.0, 0.0)), dict(job(), ink=ink()), CFG)
+        self.assertEqual(p["ink"], "2 passes sprayed so far, the last 1 with no wet spot seen. Pass 3 spends ink again.")
+        p = ai.build_proposal(reading(centre=(0.0, 0.0)), dict(job(), ink=ON), CFG)
         self.assertEqual([kind for kind, _ in ai.proposal_lines(p)][:2], ["head", "ink"])
-        self.assertIn("not measured on the plate", p["ink"])
-        p = ai.build_proposal(reading(centre=(0.0, 0.0)), job(), CFG)           # without the figures: no row
+        self.assertIn("with a wet spot seen", p["ink"])
+        p = ai.build_proposal(reading(centre=(0.0, 0.0)), job(), CFG)           # no `ink` given: no row
         self.assertNotIn("ink", [kind for kind, _ in ai.proposal_lines(p)])
 
     def test_dry_passes_before_unclog_is_proposed(self):
         """What the lab's order (raise the angle, then Unclog) can cost at worst when every raise is approved:
-        with the standard settings four dry passes are run, each pushing a whole pass of ink, before Unclog
+        with the standard settings four dry passes are run, each spraying a whole pass, before Unclog
         is proposed. This test only counts them; it changes no rule."""
         def dry_passes(start):
             history, angle, n = hist((start, ai.SEEN)), start, 0

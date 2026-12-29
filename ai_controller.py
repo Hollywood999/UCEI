@@ -12,9 +12,10 @@ What it can propose
   * a trigger-angle change or an Unclog cycle, by the lab's own rules:
     wet spot seen = not clogged; no wet spot = first raise the trigger angle,
     then Unclog; too much wet spot = lower the angle.
-Every card has an INK row: what the pump has pushed so far in this job (read
-from the pass files that were sent) and what the next pass would push (the
-host's own pump calculation). It is ink pushed, not ink seen on the plate.
+Every card has an INK row. It counts passes: how many were sprayed so far in
+this job and how many of the latest ones showed no wet spot. It shows no
+volume: the program's pump volumes are known to be incorrect, so this file
+reads no amount from the pump or syringe settings and works none out.
 
 What it needs
   * numpy and OpenCV (requirements-ai.txt). No GPU, no PyTorch.
@@ -43,7 +44,6 @@ import re
 import time
 import queue
 import logging
-import tempfile
 import threading
 from datetime import datetime
 from dataclasses import asdict
@@ -1042,133 +1042,101 @@ def judge_spot(m, known_changes, cfg):
 
 
 # =========================
-# INK (pure: what the pump pushes, never what was seen to land)
+# INK (pure: passes are counted, never volumes)
 # =========================
-def gcode_pump_mm(text):
-    """Plunger travel (mm) of the pump in a job file: the sum of its Z moves
-    as the machine runs them (G90/G91, G92 Z). The pump is the Z axis of the
-    host's G-code, so this is what a file really pushes."""
-    z, travel, absolute = 0.0, 0.0, True
-    for raw in text.splitlines():
-        words = raw.split(";", 1)[0].upper().split()
-        if not words:
-            continue
-        if words[0] == "G90":
-            absolute = True
-        elif words[0] == "G91":
-            absolute = False
-        if words[0] not in ("G0", "G1", "G00", "G01", "G92"):
-            continue
-        for w in words[1:]:
-            if w[0] != "Z":
-                continue
-            try:
-                v = float(w[1:])
-            except ValueError:
-                continue
-            if words[0] == "G92":
-                z = v
-            else:
-                new = v if absolute else z + v
-                travel += abs(new - z)
-                z = new
-    return travel
+# The program's pump volumes are known to be incorrect. So nothing here reads
+# an amount from the pump or syringe settings, from a job file or from a log,
+# and no volume is shown, logged or used: the INK row says how many passes
+# were sprayed and how many of the latest ones showed no wet spot.
+def dry_run(spots):
+    """(t, d): the latest t passes in a row without a wet spot seen, d of
+    them judged "none" (in the others the spot could not be judged)."""
+    t = d = 0
+    for s in reversed(list(spots)):
+        if s in (SEEN, FAINT, TOO_MUCH):
+            break
+        t += 1
+        d += 1 if s == NONE else 0
+    return t, d
 
 
-def ul_words(ml):
-    """A volume in microlitres, short enough for the card."""
-    ul = float(ml) * 1000.0
-    if ul < 0.005:
-        return "0 \u00b5L"
-    return f"{ul:.0f} \u00b5L" if ul >= 99.95 else f"{ul:.1f} \u00b5L" if ul >= 0.995 else f"{ul:.2f} \u00b5L"
+def _spot_words(spots, sprayed):
+    """How the latest passes ended, for the INK row: ", the last 2 with no
+    wet spot seen". `spots` holds the spot of every pass read so far."""
+    spots = list(spots)
+    if not spots:
+        return ""
+    t, d = dry_run(spots)
+    if t == 0:
+        which = "" if sprayed == 1 else "the last one "
+        return ", " + which + {FAINT: "with a faint wet spot", TOO_MUCH: "with too large a wet spot"}.get(
+            spots[-1], "with a wet spot seen")
+    which = "" if sprayed == 1 else "all " if t >= sprayed else f"the last {t} "
+    if d == t:
+        return f", {which}with no wet spot seen"
+    if d == 0:
+        return f", {which}with no wet spot confirmed (can't tell)"
+    return f", {which}with no wet spot confirmed ({d} with none seen, {t - d} can't tell)"
 
 
-def ink_line(ink, spot, pass_no, last, unclog=False):
-    """The INK row of a card. `ink` holds millilitres, each None when it
-    could not be worked out: used_ml (pushed so far in this job), this_ml
-    (the pass just run), next_ml (what the next pass would push), unclog_ml
-    (what Unclog would push; a number or a function giving it), and pump
-    (False = the pump is off in this job). Returns "" without `ink`.
+def _n_passes(k):
+    return f"{k} pass" if k == 1 else f"{k} passes"
 
-    Everything here is what the pump pushed (plunger travel times syringe
-    area), not ink known to have landed, and the text says so."""
+
+def _pump_off(count):
+    """The INK row when the host says its pump is switched off. (The present
+    host has no such switch. Nothing is said about ink here: with the pump
+    off the host still writes a short Z move at the start of a job file.)"""
+    return f"{count}; the pump is switched off in the program for this job."
+
+
+def ink_line(ink, spots, pass_no, last, unclog=False):
+    """The INK row of a card. `ink` is {"pump": False} when the pump is
+    switched off in this job, any other dict when it is on; without `ink`
+    there is no row. `spots` are the spots of the passes read so far, this
+    pass last. Passes are counted; no amount is known or shown."""
     if not ink:
         return ""
     if not ink.get("pump", True):
-        return "The pump is off in this job, so it pushes no ink."
-    used, this, nxt = ink.get("used_ml"), ink.get("this_ml"), ink.get("next_ml")
-    if used is None:
-        text = "How much ink the pump has pushed in this job could not be worked out"
-        dry = "; this pass left no wet spot." if spot == NONE else "."
-    else:
-        text = f"{ul_words(used)} pushed by the pump so far in this job"
-        of = f"the {ul_words(this)} of this pass" if this is not None else "the ink of this pass"
-        if spot == NONE:
-            dry = f"; {of} left no wet spot."
-        elif spot == UNKNOWN:
-            dry = f"; {of} could not be seen to land."
-        else:
-            dry = " (pushed, not measured on the plate)."
-    text += dry
+        return _pump_off(f"{_n_passes(pass_no)} run so far")
+    text = f"{_n_passes(pass_no)} sprayed so far{_spot_words(spots, pass_no)}."
     if last:
         return text
-    after = ""
     if unclog:
-        u = ink.get("unclog_ml")
-        u = u() if callable(u) else u
-        if u is None:
-            text += " What Unclog pushes could not be worked out."
-        elif u * 1000.0 < 0.005:
-            text += " Unclog pushes none (no pump move in its file)."
-        else:
-            text += f" Unclog would push {ul_words(u)}."
-        after = " after it"
-    if nxt is None:
-        return text + f" What pass {pass_no + 1}{after} would push could not be worked out."
-    return text + f" Pass {pass_no + 1}{after} would push {ul_words(nxt)} more."
+        return text + f" Unclog has no pump move in its file; pass {pass_no + 1} after it spends ink again."
+    return text + f" Pass {pass_no + 1} spends ink again."
 
 
-def ink_after_unclog(ink, pass_no):
-    """The INK row of the card shown when Unclog has finished; unclog_ml is
-    what the file that was sent for it pushed."""
+def ink_after_unclog(ink, spots, pass_no):
+    """The INK row of the card shown when Unclog has finished."""
     if not ink:
         return ""
     if not ink.get("pump", True):
-        return "The pump is off in this job, so it pushes no ink."
-    used, u, nxt = ink.get("used_ml"), ink.get("unclog_ml"), ink.get("next_ml")
-    text = (f"{ul_words(used)} pushed by the pump so far in this job" if used is not None
-            else "How much ink the pump has pushed in this job could not be worked out")
-    if u is None:
-        text += "; what Unclog pushed could not be worked out."
-    elif u * 1000.0 < 0.005:
-        text += "; Unclog pushed none (no pump move in its file)."
-    else:
-        text += f", {ul_words(u)} of it by Unclog."
-    if nxt is None:
-        return text + f" What pass {pass_no + 1} would push could not be worked out."
-    return text + f" Pass {pass_no + 1} would push {ul_words(nxt)} more."
+        return _pump_off(f"{_n_passes(pass_no)} run so far")
+    return (f"{_n_passes(pass_no)} sprayed so far{_spot_words(spots, pass_no)}. Unclog was run (no pump move in "
+            f"its file). Pass {pass_no + 1} spends ink again.")
 
 
-def ink_summary(ink, done, n):
-    """The INK row once a job has ended: the total, a pass that was cut
-    short, and what the passes not run would have pushed."""
+def ink_summary(ink, spots, done, n):
+    """The INK row once a job has ended: the passes sprayed, a pass that was
+    cut short (ink["cut"]), and the passes that were not run."""
     if not ink:
         return ""
+    of = f"{done} of {n} pass{'' if n == 1 else 'es'}"
     if not ink.get("pump", True):
-        return "The pump was off in this job, so it pushed no ink."
-    used, cut, rest = ink.get("used_ml"), ink.get("cut_ml"), ink.get("rest_ml")
-    passes = f"{done} of {n} pass{'' if n == 1 else 'es'}"
-    if used is None:
-        text = f"How much ink the pump pushed in this job could not be worked out ({passes} finished)"
+        return _pump_off(f"{of} run")
+    spots = list(spots)[:done]
+    if done and len(spots) < done:
+        tail = ", the last one not read"        # the job ended before its pictures were looked at
     else:
-        text = f"{ul_words(used)} pushed by the pump in {passes} (not measured on the plate)"
+        tail = _spot_words(spots, done)
+    text = f"{of} sprayed{tail}."
     if ink.get("cut"):
-        text += (f", plus at most {ul_words(cut)} in the pass that was cut short" if cut is not None
-                 else ", plus an unknown part of the pass that was cut short")
+        text += f" Pass {done + 1} was cut short: it may have spent part of its ink."
     left = n - done - (1 if ink.get("cut") else 0)
-    if left > 0 and rest is not None:
-        text += f". The {left} pass{'' if left == 1 else 'es'} not run would have pushed {ul_words(rest)} more"
-    return text + "."
+    if left > 0:
+        text += f" The {_n_passes(left)} not run spent no ink."
+    return text
 
 
 # =========================
@@ -1186,7 +1154,7 @@ def build_proposal(m, job, cfg, fits=None):
             history (earlier passes: angle, spot, unclog_before),
             known_changes (sizes of the wet spots seen so far),
             unclog_before (Unclog ran before this pass),
-            ink (optional, see ink_line(): what the pump has pushed)
+            ink (optional, see ink_line(): {"pump": is the pump switched on})
     fits -- fits(total_x, total_y) -> None or words: the bed guard
     Returns a dict; 'saw', 'wants', 'why', 'warn', 'ink' are the texts, 'step',
     'total', 'angle_to', 'unclog' are what Approve would do, 'changes' is
@@ -1246,7 +1214,7 @@ def build_proposal(m, job, cfg, fits=None):
     if last:
         out["wants"] = "Nothing: this was the last pass."
         out["why"] = "The job is finished."
-        out["ink"] = ink_line(job.get("ink"), spot, k, True)
+        out["ink"] = ink_line(job.get("ink"), [h["spot"] for h in history], k, True)
         return out
 
     # ---- path centre ----
@@ -1285,7 +1253,7 @@ def build_proposal(m, job, cfg, fits=None):
     else:
         out["wants"] = "No change: run the next pass like this one."
     out["why"] = " ".join(whys)
-    out["ink"] = ink_line(job.get("ink"), spot, k, False, out["unclog"])
+    out["ink"] = ink_line(job.get("ink"), [h["spot"] for h in history], k, False, out["unclog"])
     return out
 
 
@@ -1320,7 +1288,7 @@ def proposal_lines(p):
     if p["warn"]:
         rows.append(("warn", p["warn"]))        # first, so that it is never below the edge of the card
     if p.get("ink"):
-        rows.append(("ink", p["ink"]))          # then the ink: every pass spends some
+        rows.append(("ink", p["ink"]))          # then the ink: every pass spends some (passes counted, no volume)
     rows += [("saw", t) for t in p["saw"]]
     rows.append(("wants", p["wants"]))
     rows.append(("why", p["why"]))
@@ -1704,9 +1672,7 @@ class Controller:
                     "snapshot": H._current_gen_snapshot(), "snapshot0": H._current_gen_snapshot(),
                     "history": [], "known": [], "unclog_before": False, "last_end": None,
                     "t_request": 0.0, "gcode": "", "run_log": None,
-                    # ink: mL pushed in the finished passes (None = not known), mL of the pass file now sent,
-                    # and whether that pass has begun and not finished
-                    "ink_used": 0.0, "ink_pass": None, "ink_open": False}
+                    "pass_open": False}       # a pass has begun and not finished (it may have spent ink)
         self.pending = None
         self.switch.configure(state="disabled")
         self._set_buttons()
@@ -1739,7 +1705,7 @@ class Controller:
             H.logger.debug("[AI] preview not updated", exc_info=True)
         with open(H.path_file, "r", encoding="utf-8", errors="replace") as f:
             job["gcode"] = f.read()
-        job["ink_pass"], job["ink_open"] = self._file_ink_ml(job["gcode"]), False
+        job["pass_open"] = False
         job["t_request"] = time.time()
         job["run_log"] = None
         self.phase = "starting"
@@ -1755,8 +1721,9 @@ class Controller:
         """Writes the job file for ONE pass with the host's own, unchanged
         write_gcode(): its start (trigger and air off, homing, pump set-up,
         pump position zeroed with G92 Z0), the pass, and its end (trigger and
-        air off, back to machine home). The pump amounts of the pass are the
-        same as in the whole job, because the host works them out per pass."""
+        air off, back to machine home). The pump moves of the pass are the
+        ones the host writes for that pass of the whole job (it works them
+        out per pass); this file does not read or change them."""
         H = self.H
         passes_setting = H.NUM_PASSES
         H.NUM_PASSES = 1        # this file holds ONE pass: a pause inside it is not a pass boundary
@@ -1765,102 +1732,23 @@ class Controller:
         finally:
             H.NUM_PASSES = passes_setting
 
-    # ---------- ink: what the pump pushes ----------
-    def _pump_on(self):
-        try:
-            return bool(self.H.PUMP_ENABLED_VAR.get())
-        except Exception:
-            return True
-
-    def _file_ink_ml(self, text):
-        """mL the pump pushes in a job file: the pump (Z) moves written in
-        it, with the host's syringe setting. None when it cannot be worked out."""
-        try:
-            if not self._pump_on():
-                return 0.0
-            return gcode_pump_mm(text) / self.H.pump_params()["mm_per_ml"]
-        except Exception:
-            self.H.logger.debug("[AI] ink of a file not worked out", exc_info=True)
-            return None
-
-    def _pass_ink_ml(self, paths):
-        """mL the pump would push in ONE pass with these paths, from the
-        host's own pump calculation (the one write_gcode() uses), in either
-        pump mode. None when it cannot be worked out."""
-        H = self.H
-        try:
-            if not self._pump_on():
-                return 0.0
-            pp = H.pump_params()
-            passes_setting = H.NUM_PASSES
-            H.NUM_PASSES = 1        # as in _write_pass(): these paths are one pass
-            try:
-                plan = H.pump_ratios_per_pass(paths, pp)
-            finally:
-                H.NUM_PASSES = passes_setting
-            return sum(abs(q["k"]) * q["length_mm"] for q in plan) / pp["mm_per_ml"]
-        except Exception:
-            H.logger.debug("[AI] ink of a pass not worked out", exc_info=True)
-            return None
-
-    def _unclog_ink_ml(self):
-        """mL the pump would push during Unclog with its present settings:
-        the host's own writer makes the file (in the temporary folder, removed
-        again) and its pump moves are counted. None when that cannot be done."""
-        H = self.H
-        try:
-            raw = H.unclog_angle_tb.get().strip()
-            angle = H.get_servo_angle() if raw == "" else int(raw)
-            wiggle = int(H.unclog_wiggle_tb.get().strip() or 0)
-            duration = float(H.unclog_time_tb.get().strip())
-            fd, tmp = tempfile.mkstemp(prefix="ai_unclog_", suffix=".gcode")
-            os.close(fd)
-            try:
-                H.write_unclog_gcode(tmp, angle, wiggle, duration)
-                with open(tmp, "r", encoding="utf-8", errors="replace") as f:
-                    text = f.read()
-            finally:
-                os.remove(tmp)
-            return self._file_ink_ml(text)
-        except Exception:
-            H.logger.debug("[AI] ink of Unclog not worked out", exc_info=True)
-            return None
-
-    def _count_unclog_ink(self):
-        """After an Unclog run: what the file the host sent for it pushed
-        (mL), added to the job's ink. None when the file cannot be read."""
-        H, job = self.H, self.job
-        try:
-            path = os.path.join(os.path.dirname(os.path.abspath(H.__file__)), H.UNCLOG_GCODE)
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                u = self._file_ink_ml(f.read())
-        except Exception:
-            u = None
-        job["ink_used"] = None if u is None or job["ink_used"] is None else job["ink_used"] + u
-        return u
-
+    # ---------- ink: passes are counted, no volume is read or worked out ----------
     def _ink(self):
-        """The job's ink so far and what the next pass would push, for ink_line()."""
-        job = self.job
-        k = job["done"]
-        return {"pump": self._pump_on(), "used_ml": job["ink_used"], "this_ml": job["ink_pass"],
-                "next_ml": self._pass_ink_ml(job["passes"][k]) if k < job["n"] else None,
-                "unclog_ml": self._unclog_ink_ml}
-
-    def _ink_at_end(self, job, cut):
-        """The job's ink when it ends, for ink_summary(). cut = a pass had begun and did not finish."""
+        """For ink_line(): only whether the pump is switched on in this job.
+        No amount is read from the host: its pump volumes are known to be
+        incorrect."""
         try:
-            first = job["done"] + (1 if cut else 0)
-            rest = [self._pass_ink_ml(ps) for ps in job["passes"][first:]]
-            return {"pump": self._pump_on(), "used_ml": job["ink_used"], "cut": cut, "cut_ml": job["ink_pass"],
-                    "rest_ml": None if any(r is None for r in rest) else sum(rest)}
+            return {"pump": bool(self.H.PUMP_ENABLED_VAR.get())}
         except Exception:
-            return None
+            return {"pump": True}
+
+    def _spots(self, job=None):
+        return [h["spot"] for h in (job or self.job)["history"]]
 
     def _pass_started(self):
         H, job = self.H, self.job
         self.phase = "pass"
-        job["ink_open"] = True
+        job["pass_open"] = True
         note = (f"AI controller: pass {job['k']} of {job['n']}, path centre {_total_words(job['total'])}, "
                 f"trigger {job['angle']:g} deg")
         try:
@@ -1888,11 +1776,10 @@ class Controller:
                     self._end_job(f"Unclog ended early ({REASON_WORDS.get(reason, reason)})")
             else:
                 job["unclog_before"] = True
-                self._count_unclog_ink()
                 self._remember("Unclog was run by hand while the job waited.")
             return
         if self.phase in ("starting", "pass"):
-            job["ink_open"] = True       # a run ended: its pass had begun, even if the clock had not seen it yet
+            job["pass_open"] = True      # a run ended: its pass had begun, even if the clock had not seen it yet
             if reason == "completed":
                 self._pass_done()
             else:
@@ -1913,9 +1800,7 @@ class Controller:
         job = self.job
         job["done"] = job["k"]
         job["last_end"] = time.time()
-        job["ink_open"] = False
-        job["ink_used"] = (None if job["ink_used"] is None or job["ink_pass"] is None
-                           else job["ink_used"] + job["ink_pass"])
+        job["pass_open"] = False
         self.phase = "reading"
         self._status(f"Pass {job['k']} of {job['n']} is done. Looking for its recording...")
         args = {"k": job["k"], "t_from": job["t_request"], "t_to": job["last_end"], "gcode": job["gcode"],
@@ -2064,10 +1949,8 @@ class Controller:
         job["unclog_before"] = True
         job["last_end"] = time.time()
         k, n = job["done"], job["n"]
-        pushed = self._count_unclog_ink()         # first: it adds to the job's ink
-        ink = dict(self._ink(), unclog_ml=pushed)
         self.pending = {"after_unclog": True, "pass_no": k, "passes": n, "spot": UNKNOWN, "wants": "", "warn": "",
-                        "ink": ink_after_unclog(ink, k)}
+                        "ink": ink_after_unclog(self._ink(), self._spots(), k)}
         self._card_rows([("head", f"Unclog finished (after pass {k} of {n})"),
                          ("ink", self.pending["ink"]),
                          ("wants", f"Run pass {k + 1} at {job['angle']:g} degrees, path centre "
@@ -2084,8 +1967,8 @@ class Controller:
         H, job = self.H, self.job
         if job is None:
             return
-        cut = bool(job["ink_open"]) or (self.phase == "starting" and bool(H._run_active))
-        ink = ink_summary(self._ink_at_end(job, cut), job["done"], job["n"])
+        cut = bool(job["pass_open"]) or (self.phase == "starting" and bool(H._run_active))
+        ink = ink_summary(dict(self._ink(), cut=cut), self._spots(job), job["done"], job["n"])
         self.token += 1                      # anything still on its way is dropped
         self.job, self.phase = None, "idle"
         self._set_buttons()
@@ -2101,7 +1984,7 @@ class Controller:
         if not keep_card:
             self._card_rows([("label", text)])
         elif ink and any(kind == "ink" for kind, _ in self._rows):
-            self._card_rows([(kind, ink if kind == "ink" else row) for kind, row in self._rows])   # the job's total
+            self._card_rows([(kind, ink if kind == "ink" else row) for kind, row in self._rows])   # the job's count
         H._last_generated_params = None      # whatever happens next, a later Start writes the whole job afresh
         self.restore = {"snapshot": job["snapshot"], "until": time.time() + 60.0, "local": False}
         try:

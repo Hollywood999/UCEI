@@ -1,6 +1,6 @@
 """One job per pass: the file the AI controller sends for pass k must make
-the machine do what pass k of the whole job does, with the same amount of
-ink, and each file must start by homing and zeroing the pump position.
+the machine do what pass k of the whole job does, with the same pump
+moves, and each file must start by homing and zeroing the pump position.
 
 For every path type, with both pump modes, the whole job file (written by
 the controller as always) is compared with the single-pass files."""
