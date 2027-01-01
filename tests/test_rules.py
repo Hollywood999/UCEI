@@ -17,7 +17,11 @@ sys.path.insert(0, os.path.dirname(HERE))
 import ai_controller as ai
 import common
 
-CFG = ai.load_settings(os.path.join(common.tmp_root(), "none.json"))[0]
+DEFAULT = ai.load_settings(os.path.join(common.tmp_root(), "none.json"))[0]
+# The rules below are tried with the angle limits of the recorded evening (20 to 39 degrees). Since version 2
+# the limits of a job come from the operator's own starting angle (job_cfg(), see test_look_rules.py); what
+# advise_angle() does with the limits it is given has not changed.
+CFG = dict(DEFAULT, angle_min_deg=20, angle_max_deg=39)
 
 
 class ShiftLimits(unittest.TestCase):
@@ -272,6 +276,20 @@ class Matching(unittest.TestCase):
         self.assertTrue(ai.recording_finished(mine))
         self.assertNotEqual(old, mine)
 
+    def test_a_folder_already_read_is_never_taken_again(self):
+        """Version 2: the look ends a few seconds before pass 1 starts. When the recording of pass 1 is
+        missing, the folder of the look (already read) must not be taken for it."""
+        now = time.time()
+        look = self.make("10-30-00_raster", now - 14, gcode="G4 S6\n")
+        self.assertEqual(ai.match_recording(self.root, now - 8, now, 8.0, None, "G1 X2\n")[0], look)       # by time alone
+        path, words = ai.match_recording(self.root, now - 8, now, 8.0, None, "G1 X2\n", exclude=(look,))
+        self.assertIsNone(path)
+        self.assertIn("no recording", words)
+        run = f"/somewhere/SprayLogs/{self.day}/10-30-00.csv"
+        named = self.make("10-30-20_raster", now - 6, run_file=run)
+        self.assertIsNone(ai.match_recording(self.root, now - 8, now, 8.0, os.path.join("x", "SprayLogs", self.day, "10-30-00.csv"),
+                                             None, exclude=(look, named))[0])
+
     def test_run_log_name_wins(self):
         now = time.time()
         a = self.make("11-00-00_raster", now - 30, run_file=f"/somewhere/SprayLogs/{self.day}/11-00-00.csv")
@@ -431,7 +449,12 @@ class Settings(unittest.TestCase):
     def test_defaults_are_the_agreed_numbers(self):
         self.assertEqual((CFG["gain"], CFG["dead_band_mm"], CFG["act_above_mm"], CFG["max_step_mm"], CFG["max_total_mm"]),
                          (0.7, 0.2, 0.3, 0.5, 1.0))
-        self.assertEqual((CFG["angle_step_deg"], CFG["angle_min_deg"], CFG["angle_max_deg"]), (2, 20, 39))
+        # version 2: no fixed angle range any more; the AI stays within 6 degrees of the operator's start
+        self.assertEqual((DEFAULT["angle_step_deg"], DEFAULT["angle_above_start_deg"], DEFAULT["angle_below_start_deg"],
+                          DEFAULT["angle_min_deg"], DEFAULT["angle_max_deg"]), (2, 6, 6, None, None))
+        self.assertEqual((DEFAULT["max_look_shift_mm"], DEFAULT["look_proven_mm"], DEFAULT["look_agree_mm"],
+                          DEFAULT["opening_mm"], DEFAULT["opening_tol"], DEFAULT["aim_offset_mm"]),
+                         (15.0, 2.0, 0.5, 12.3, 0.08, [0.0, 0.0]))
 
 
 if __name__ == "__main__":

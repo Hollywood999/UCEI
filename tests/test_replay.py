@@ -1,7 +1,9 @@
 """The whole chain on real pictures: a 5-pass job at the GUI with the AI
 controller on, against the fake OctoPrint server, while the stand-in
 recorder hands over, pass by pass, the pictures of a recorded 5-pass job
-in which the ink ran out. Skipped unless SPRAYER_TEST_RECORDINGS and
+in which the ink ran out. Version 2: for the look before pass 1 it hands
+over the pictures of that job's first pause between passes, which show
+what a look shows (head parked at the work home, air on, trigger closed). Skipped unless SPRAYER_TEST_RECORDINGS and
 SPRAYER_TEST_CALIBRATION are given (recordings are not in the repository).
 
 The job set up at the GUI is the recorded one (10 mm circle, zig-zag,
@@ -48,11 +50,25 @@ class Replay(unittest.TestCase):
         if src is None:
             self.skipTest("no 5-pass recording or no calibration file found")
         plan = [dict(mode="replay", source=src, layer=k) for k in (1, 2, 3, 4, 5)]
-        opts = common.ai_opts(plan, JOB, answers=["auto"] * 4, real=True, generate_first=True)
+        opts = common.ai_opts(plan, JOB, answers=["auto"] * 4, real=True, generate_first=True,
+                              look=[dict(mode="replay", source=src, pause=1)])
         res = common.run_gui("ai_flow", opts)
         self.assertTrue(res["ok"], f"{res.get('error')}\n{res.get('stderr_tail', '')}")
+        # the look: the mold is found in the real still pictures, and confirmed
+        self.assertEqual(len(res["looks"]), 1)
+        lk = res["looks"][0]
+        self.assertTrue(lk["found"], lk["card"])
+        self.assertTrue(lk["picture_on_card"])
+        self.assertTrue(lk["pressed"])
+        self.assertIsNone(lk["plan"]["closer"])                    # a view the reading was checked in: no second look
         P = res["proposals"]
         self.assertEqual(len(P), 4)
+        # the mold middle of the look against the one the reading of pass 1 gives (the replayed pictures show
+        # the job where it was recorded: path centre 3.25 mm right of the work home)
+        fit = (JOB["work_home"][0] + 3.25 + P[0]["centre"][0], JOB["work_home"][1] + P[0]["centre"][1])
+        apart = math.hypot(lk["mold"][0] - fit[0], lk["mold"][1] - fit[1])
+        self.assertLess(apart, 0.3)
+        self.assertLess(math.hypot(*lk["plan"]["shift"]), 1.0)     # the recorded job was nearly centred
         for p in P:
             self.assertEqual(p.get("posts_while_waiting"), [])
         # passes 1 and 2: wet spot seen, centre read by the tracker and confirmed by the circle finder
@@ -79,7 +95,9 @@ class Replay(unittest.TestCase):
         text = "\n".join(res["notes"]["records"])
         self.assertIn("JOB ENDED: all 5 pass(es) were run", text)
         self.assertEqual(res["notes"]["work_home"], [112.5, 105.5])
-        print("\n    " + " | ".join(f"pass {p['pass_no']}: {p['spot']}, {p['wants']}" for p in P), end=" ")
+        print(f"\n    look: mold middle {lk['mold'][0]:.2f}, {lk['mold'][1]:.2f} mm from machine home, {apart:.2f} mm from "
+              f"where the reading of pass 1 puts it; job moved {lk['plan']['shift'][0]:+.2f}, {lk['plan']['shift'][1]:+.2f} mm")
+        print("    " + " | ".join(f"pass {p['pass_no']}: {p['spot']}, {p['wants']}" for p in P), end=" ")
 
 
 if __name__ == "__main__":

@@ -165,6 +165,158 @@ def proposal_snapshot(ctx):
     return keep
 
 
+LOOK_RUNNING = ("look_starting", "look", "look_reading")
+
+
+def look_snapshot(ctx):
+    """The card of a look as it waits (version 2)."""
+    ai = ctx.ai
+    p = dict(ai.pending or {})
+    res, plan = dict(p.get("res") or {}), p.get("plan")
+    keep = {k: res.get(k) for k in ("found", "why", "mold", "head", "view", "opening_mm", "apart_mm", "pictures", "path",
+                                    "seconds")}
+    keep.update(n=p.get("n"), ok=p.get("ok"), second_of=p.get("second_of"), home=p.get("home"),
+                plan=None if plan is None else {k: plan.get(k) for k in ("shift", "dist", "from_home", "problem", "closer",
+                                                                         "view_off", "fit", "margin")},
+                has_picture=bool(p.get("png")), picture_bytes=len(p.get("png") or b""),
+                picture_on_card=ai._photo is not None and ai.picture.winfo_manager() == "grid",
+                picture_size=None if ai._photo is None else [ai._photo.width(), ai._photo.height()],
+                on_screen=bool(ai.card._textbox.winfo_viewable()), fits=ai._card_fits(),
+                history_hidden=ai.history.winfo_manager() == "")
+    keep.update(look_state(ctx))
+    keep.update(t=time.time(), n_requests=len(ctx.fake.requests))
+    return keep
+
+
+def look_state(ctx):
+    """What the card, the buttons and the status line say right now."""
+    ai = ctx.ai
+    return dict(card=card_text(ai), status=ai.status_var.get(),
+                colours={"approve": ai.approve_button.cget("fg_color"), "unchanged": ai.unchanged_button.cget("fg_color"),
+                         "stop": ai.stop_button.cget("fg_color")},
+                buttons={"approve": [ai.approve_button.cget("text"), str(ai.approve_button.cget("state"))],
+                         "unchanged": [ai.unchanged_button.cget("text"), str(ai.unchanged_button.cget("state"))],
+                         "stop": [ai.stop_button.cget("text"), str(ai.stop_button.cget("state"))]},
+                angle_box=ctx.g("servoDegreetb").get(), work_home=[ctx.g("WORK_HOME_X"), ctx.g("WORK_HOME_Y")],
+                state=ctx.state(), phase=ai.phase)
+
+
+def run_looks(ctx, looks, handled):
+    """From Start Print (or an answer on a look card) until the next look
+    card waits, pass 1 has been sent, or the job is over. An event
+    "during_look_<n>" happens while look n runs."""
+    G, ai, events = ctx.G, ctx.ai, ctx.opts["flow"].get("events", {})
+    while ai.job is not None and ai.phase in LOOK_RUNNING:
+        n = ai.job["looks"]
+        ev = events.get(f"during_look_{n}")
+        if ev and n not in handled:
+            handled.add(n)
+            ctx.fake.hold_at = 0.4
+            yield ctx.until(lambda: ctx.state() == "Printing" and (ctx.fake.progress() or 0) >= 0.39, 60, f"look {n} at 40 %")
+            ctx.note(f"phase_during_look_{n}", ai.phase)
+            ctx.note(f"status_during_look_{n}", ai.status_var.get())
+            if ev == "estop":
+                ctx.press(G["estop_button"])
+            elif ev == "stop":
+                ctx.press(G["stop_print_button"])
+            elif ev == "pause_resume":
+                ctx.press(G["pause_print_button"])
+                yield ctx.until(lambda: ctx.state() == "Paused", 30, "the pause")
+                yield 0.5
+                ctx.press(G["resume_print_button"])
+                yield ctx.until(lambda: ctx.state() == "Printing", 30, "the resume")
+            elif ev == "close":
+                ctx.note("closed_during", ai.phase)
+                return
+            ctx.fake.hold_at = None
+            ctx.fake.release()
+        yield ctx.until(lambda: ai.job is None or ai.phase not in LOOK_RUNNING or ai.job["looks"] != n, 150,
+                        f"look {n} to be read")
+
+
+def look_cards(ctx):
+    """Every look of a job with its card, until pass 1 has been sent or the
+    job is over. opts["flow"]:
+        looks   what to press on each look card: "confirm", "again", "stop"
+        events  "during_look_<n>": "estop" | "stop" | "pause_resume" | "close"
+                "at_look_<card>": a list of things done while that card waits, each one of
+                    {"angle": text}      typed into the program's Trigger box
+                    {"home": [x, y]}     the work home set (as Set Work Home does)
+                    "change_setting"     another setting changed (the feed rate)
+                    "start_again"        Start Print pressed once more
+                    "estop" | "close"
+    Returns True when the scenario is over (window closed)."""
+    G, ai, flow = ctx.G, ctx.ai, ctx.opts["flow"]
+    events = flow.get("events", {})
+    shots = dict(flow.get("shots", {}))
+    answers = list(flow.get("looks", []))
+    looks, handled = [], set()
+    ctx.out["looks"] = looks
+    while True:
+        yield from run_looks(ctx, looks, handled)
+        if ctx.out.get("notes", {}).get("closed_during"):
+            return True
+        if ai.job is None or ai.phase != "look_card":
+            return False
+        snap = look_snapshot(ctx)
+        looks.append(snap)
+        k = len(looks)
+        if f"look{k}" in shots:
+            yield 0.5
+            ctx.shot(shots[f"look{k}"])
+        yield float(flow.get("think_s", 0.8))       # nothing may be sent while the card waits
+        snap["posts_while_waiting"] = [r["path"] for r in ctx.fake.requests[snap["n_requests"]:] if r["method"] == "POST"]
+        for act in events.get(f"at_look_{k}", []):
+            if act == "estop":
+                ctx.press(G["estop_button"])
+                yield ctx.until(lambda: ai.job is None, 15, "the job to end on E-STOP")
+                snap["after_estop_buttons"] = [str(b.cget("state")) for b in (ai.approve_button, ai.unchanged_button, ai.stop_button)]
+                n = len(posts(ctx, "/api/files/local"))
+                ai._on_approve()                    # even a call straight to the handler must do nothing now
+                ai._on_unchanged()
+                yield 0.5
+                snap["uploads_after_estop_click"] = len(posts(ctx, "/api/files/local")) - n
+                yield ctx.until(lambda: ctx.idle() and not G["_reset_in_progress"], 60, "the reset after E-STOP")
+                return False
+            if act == "close":
+                ctx.note("closed_during", ai.phase)
+                return True
+            if act == "change_setting":
+                ctx.type_into(G["feedratetb"], 150)
+                G["setFeedrate"]()
+            elif act == "start_again":
+                n = len(posts(ctx))
+                ctx.press(G["start_print_button"])
+                yield 0.5
+                snap["posts_on_second_start"] = len(posts(ctx)) - n
+            elif isinstance(act, dict) and "angle" in act:
+                ctx.type_into(G["servoDegreetb"], act["angle"])
+            elif isinstance(act, dict) and "home" in act:
+                G["set_work_home"](float(act["home"][0]), float(act["home"][1]), " (test)")
+            yield 0.7                               # the card follows within a tick of the clock
+            snap.setdefault("after", []).append(dict(look_state(ctx), act=act))
+            if f"look{k}_after" in shots:
+                ctx.shot(shots[f"look{k}_after"])
+        answer = answers.pop(0) if answers else "confirm"
+        snap["answer"] = answer
+        button = {"confirm": ai.approve_button, "again": ai.unchanged_button, "stop": ai.stop_button}[answer]
+        n_posts = len(posts(ctx))
+        snap["pressed"] = ctx.press(button)
+        if events.get("double_click"):
+            ctx.press(button)
+            button.invoke()
+        if not snap["pressed"]:
+            # a greyed-out button: even a call straight to its handler sends nothing
+            ai._on_approve() if answer == "confirm" else None
+            yield 0.6
+            snap["posts_after_dead_button"] = len(posts(ctx)) - n_posts
+            snap["phase_after_dead_button"] = ai.phase
+            nxt = answers.pop(0) if answers else "stop"
+            snap["then"] = nxt
+            snap["then_pressed"] = ctx.press({"confirm": ai.approve_button, "again": ai.unchanged_button,
+                                              "stop": ai.stop_button}[nxt])
+
+
 def ai_done(ctx):
     ai = ctx.ai
     return ai.job is None and ai.restore is None and ctx.idle()
@@ -196,14 +348,19 @@ def wrap_up(ctx):
     if ctx.recorder is not None:
         ctx.note("recordings", list(ctx.recorder.folders))
         ctx.note("truth", list(ctx.recorder.truth))
+        ctx.note("look_truth", list(ctx.recorder.looks))
+        ctx.note("sim_mold", None if ctx.recorder.mold is None else list(ctx.recorder.mold))
 
 
 def ai_flow(ctx):
     """A job with the AI controller on. opts["flow"]:
         job      the settings (as for setup_job)
+        looks    what to press on each look card (see look_cards); "confirm" when the list runs out
         answers  what to press on each card: "approve", "unchanged", "stop",
                  "auto" (approve when there is something to approve, else unchanged)
-        events   things that happen at given moments, see below
+        refusals settings with which Start Print is pressed first and must be refused, each
+                 {"angle": text} (the Trigger box) and/or {"air": False} (Auto Air); put right again afterwards
+        events   things that happen at given moments, see below and look_cards
     """
     G, ai, flow = ctx.G, ctx.ai, ctx.opts["flow"]
     events = flow.get("events", {})
@@ -219,14 +376,55 @@ def ai_flow(ctx):
     ctx.shot("02_on_waiting")
     ctx.note("status_on", ai.status_var.get())
     ctx.note("card_on", card_text(ai))
+    if flow.get("air_off"):
+        G["AIR_CUT_VAR"].set(False)
+    shots = dict(flow.get("shots", {}))
+    refusals = []
+    for bad in flow.get("refusals", []):        # Start Print with something the AI controller must refuse
+        if "angle" in bad:
+            ctx.type_into(G["servoDegreetb"], bad["angle"])
+        if "air" in bad:
+            G["AIR_CUT_VAR"].set(bool(bad["air"]))
+        n0, b0 = len(ctx.fake.requests), len(ctx.boxes)
+        ctx.press(G["start_print_button"])
+        yield 0.8
+        refusals.append({"what": bad, "job": ai.job is not None, "status": ai.status_var.get(), "card": card_text(ai),
+                         "posts": [r["path"] for r in ctx.fake.requests[n0:] if r["method"] == "POST"],
+                         "boxes": len(ctx.boxes) - b0, "tab": G["tabview"].get(), "phase": ai.phase,
+                         "file_is_whole_job": ctx.job_file().decode("latin-1") == ctx.out["notes"].get("full_file")})
+        if "refusal" in shots and len(refusals) == 1:
+            ctx.shot(shots["refusal"])
+        ctx.type_into(G["servoDegreetb"], flow["job"].get("angle", 29))     # as it was
+        G["AIR_CUT_VAR"].set(True)
+        ctx.note("refusals", refusals)
+    n_before_start = len(ctx.fake.requests)
     ctx.press(G["start_print_button"])
     if events.get("double_start"):
         ctx.press(G["start_print_button"])
         G["start_print"]()                      # and once more, as fast as a call can be
     proposals = []
     answers = list(flow.get("answers", []))
-    shots = dict(flow.get("shots", {}))
-    while True:
+    if ai.job is None:                           # the job was refused (no angle, Auto Air off, ...)
+        yield 0.8
+        ctx.note("refused", {"status": ai.status_var.get(), "card": card_text(ai),
+                             "posts": [r["path"] for r in ctx.fake.requests[n_before_start:] if r["method"] == "POST"]})
+        if "refused" in shots:
+            ctx.shot(shots["refused"])
+    closed = yield from look_cards(ctx)          # version 2: the look(s) before pass 1
+    if closed:
+        wrap_up(ctx)
+        return
+    ai.cfg.update(flow.get("cfg_for_passes") or {})      # e.g. a short wait for the recording of a pass only
+    if ai.job is not None:
+        ctx.note("base", list(ai.job["base"]))
+        ctx.note("mold_confirmed", None if ai.job["mold"] is None else list(ai.job["mold"]))
+        ctx.note("angle_start", ai.job["angle_start"])
+        ctx.note("limits", [ai.job["cfg"]["angle_min_deg"], ai.job["cfg"]["angle_max_deg"]])
+        ctx.note("pass1_card", card_text(ai))
+        if "pass1" in shots:
+            yield 0.3
+            ctx.shot(shots["pass1"])
+    while ai.job is not None:
         k = len(proposals) + 1
         ev = events.get(f"during_pass_{k}")
         if ev:

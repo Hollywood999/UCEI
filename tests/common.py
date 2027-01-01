@@ -79,7 +79,7 @@ def new_script():
 _n = [0]
 
 
-def run_gui(scenario, opts=None, script=None, show=False, timeout=420):
+def run_gui(scenario, opts=None, script=None, show=False, timeout=900):
     """One GUI session in the sandbox. Returns the result dict of the harness."""
     _n[0] += 1
     work = os.path.join(tmp_root(), f"gui_{_n[0]:02d}_{scenario}")
@@ -89,6 +89,7 @@ def run_gui(scenario, opts=None, script=None, show=False, timeout=420):
            "--scenario", scenario, "--out", out, "--opts", json.dumps(opts or {})]
     if show:
         cmd.append("--show")
+    timeout = max(timeout, float((opts or {}).get("time_limit", 0)) + 120)      # the session's own limit comes first
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace")
     if not os.path.isfile(out):
         return {"ok": False, "error": "the harness wrote no result:\n" + p.stdout[-3000:] + p.stderr[-3000:], "work": work}
@@ -121,16 +122,19 @@ def generated_calibration(**look):
     return path
 
 
-def ai_opts(plan, job, answers=None, events=None, config=None, calibration=None, real=False, **flow):
-    """Options for an "ai_flow" session with the stand-in recorder."""
+def ai_opts(plan, job, answers=None, events=None, config=None, calibration=None, real=False, look=None, **flow):
+    """Options for an "ai_flow" session with the stand-in recorder. look: the
+    plan of the looks (see fake_recorder.FakeRecorder); flow["looks"]: what
+    is pressed on each look card."""
     root = os.path.join(tmp_root(), f"recordings_{_n[0] + 1:02d}")
     os.makedirs(root, exist_ok=True)
-    cfg = {"recordings_dir": root, "recording_wait_s": 6.0, "start_timeout_s": 8.0}
+    # generous waits: the tests must also pass on a PC that is busy with other work
+    cfg = {"recordings_dir": root, "recording_wait_s": 40.0, "start_timeout_s": 20.0}
     if not real:   # generated pictures: the tracker has never seen such a plate, so the circle finder does the work
         cfg.update(use_tracker=False, circle_finder_may_shift=True)
     cfg.update(config or {})
     cal = calibration or (CALIBRATION if real else generated_calibration())
     opts = {"copy": AI_FILES, "write": {"ai_config.json": json.dumps(cfg)}, "copy_from": {"ai_calibration.npz": cal},
-            "recorder": {"root": root, "plan": plan},
+            "recorder": {"root": root, "plan": plan, "look": look},
             "flow": dict(flow, job=job, answers=answers or [], events=events or {})}
     return opts

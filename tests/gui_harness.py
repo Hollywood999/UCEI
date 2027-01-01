@@ -261,6 +261,8 @@ def main():
 
     # ---- the lab's fixed job-file folder, and the working folder, are the sandbox ----
     os.chdir(app)
+    if opts.get("relative_home"):       # for pictures of the window: no path of this PC in the log box
+        os.environ["HOME"] = os.environ["USERPROFILE"] = os.path.join("..", "home")
     real_open = builtins.open
 
     def sandbox_open(file, *args, **kwargs):
@@ -289,7 +291,7 @@ def main():
     sys.argv = [mod.__file__]
     sys.path.insert(0, app)                # as when the script is started directly: its own folder comes first
     started = time.time()
-    hard_limit = float(opts.get("time_limit", 240))
+    hard_limit = float(opts.get("time_limit", 600))
 
     def write_out():
         out["requests"] = fake.requests
@@ -308,7 +310,8 @@ def main():
         if opts.get("recorder"):               # the stand-in for the camera recorder (needs OpenCV)
             from fake_recorder import FakeRecorder
             import ai_controller as _ai
-            ctx.recorder = FakeRecorder(fake, opts["recorder"]["root"], _ai.load_settings()[0], opts["recorder"].get("plan"))
+            ctx.recorder = FakeRecorder(fake, opts["recorder"]["root"], _ai.load_settings()[0], opts["recorder"].get("plan"),
+                                        opts["recorder"].get("look"))
         if not opts["show"]:
             root.withdraw()
         else:

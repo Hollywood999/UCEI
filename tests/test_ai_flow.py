@@ -7,7 +7,15 @@ sign would make the next reading worse and fail these tests.
 
 Checked throughout: nothing is sent while a proposal waits; every pass is
 one upload and one start through the controller's own code; the work home
-is never changed; the whole, unshifted job file is put back at the end."""
+is never changed; the whole, unshifted job file is put back at the end.
+
+Since version 2 every job begins with a look for the mold (see
+test_look_flow.py). In the tests here that look finds the simulated mold
+where the stand-in recorder puts it by default (3.5 mm right of and 1.0 mm
+below the work home), the Confirm button is pressed, and the passes then
+go as they did in version 1, counted from the confirmed middle. Checked
+in every run besides: nothing is sent while a look card waits, every look
+file sent cannot spend ink, and no pass is sent before a Confirm."""
 import math
 import os
 import re
@@ -19,6 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 import common
+import ai_controller as ai
 
 JOB = dict(shape="Circle", width=14, path="ZigZag", passes=3, spacing=1.5, feed=800, delay=0, plume=3.5, angle=29,
            work_home=(100, 100))
@@ -50,10 +59,63 @@ def job_posts(res, command):
             and (r.get("json") or {}).get("command") == command]
 
 
+def job_file(name):
+    """An upload that is a job file (a path file of the program), not a preview and not Unclog."""
+    return name.endswith(".gcode") and not name.startswith("PREVIEW") and name != "unclog.gcode"
+
+
+def is_look(text):
+    return not ai.gcode_layers(text) and ai.look_file_problem(text) == ""
+
+
+def look_uploads(res):
+    """The job files sent for looks (version 2)."""
+    return [u for u in uploads(res) if job_file(u["name"]) and is_look(u["text"])]
+
+
 def pass_uploads(res):
-    """The job files sent for single passes: what lies between the Generate uploads and the file put back."""
-    full = res["notes"]["full_file"].replace("\r\n", "\n")
-    return [u for u in uploads(res) if u["name"] == "raster.gcode" and u["text"] != full]
+    """The job files sent for single passes: what lies between the Generate uploads and the file put back,
+    without the looks."""
+    full = (res["notes"].get("full_file") or "").replace("\r\n", "\n")
+    return [u for u in uploads(res) if job_file(u["name"]) and u["text"] != full and not is_look(u["text"])
+            and ai.gcode_layers(u["text"])]
+
+
+def spray_starts(res):
+    """The starts of jobs that are not looks (passes, Unclog, a whole job)."""
+    files = uploads(res)
+    out = []
+    for s in job_posts(res, "start"):
+        before = [u for u in files if u["n"] < s["n"]]
+        if not (before and job_file(before[-1]["name"]) and is_look(before[-1]["text"])):
+            out.append(s)
+    return out
+
+
+def position(res, n):
+    """Where in the list of requests the request numbered n is."""
+    return next(i for i, r in enumerate(res["requests"]) if r["n"] == n)
+
+
+def sprayed_middle(text):
+    """Middle of the sprayed shape of a job file, from its moves alone: the box round every spray move
+    (G1), each taken with the point it starts from. Millimetres from machine home."""
+    x = y = None
+    xs, ys = [], []
+    for line in text.splitlines():
+        m = re.match(r"(G0|G1)\b(.*)", line)
+        if not m:
+            continue
+        mx, my = re.search(r"X(-?[\d.]+)", m.group(2)), re.search(r"Y(-?[\d.]+)", m.group(2))
+        nx, ny = (float(mx.group(1)) if mx else x), (float(my.group(1)) if my else y)
+        if m.group(1) == "G1" and (mx or my):
+            if x is not None:
+                xs.append(x)
+                ys.append(y)
+            xs.append(nx)
+            ys.append(ny)
+        x, y = nx, ny
+    return (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
 
 
 def first_line_xy(text):
@@ -82,25 +144,36 @@ def ai_texts(res):
         for card in (p, p.get("after_unclog_card") or {}):
             out += [str(card.get(k) or "") for k in ("card", "ink", "status", "warn", "wants", "why")]
             out += [str(b[0]) for b in (card.get("buttons") or {}).values()]
+    for lk in res.get("looks", []):
+        for card in [lk] + list(lk.get("after") or []):
+            out += [str(card.get(k) or "") for k in ("card", "status")]
+            out += [str(b[0]) for b in (card.get("buttons") or {}).values()]
     n = res.get("notes", {})
     out += list(n.get("records") or []) + [str(n.get("final_card") or ""), str(n.get("final_status") or "")]
+    out += [str(n.get(k) or "") for k in ("status_on", "card_on", "pass1_card")]
+    for r in [n.get("refused") or {}] + list(n.get("refusals") or []):
+        out += [str(r.get("status") or ""), str(r.get("card") or "")]
     out += [line for line in str(n.get("ai_log") or "").splitlines() if " recording " not in line]
     out += [line for line in res.get("log", []) if "[AI]" in line]
     out += [str(row.get("comments") or "") for row in n.get("run_rows") or []]
     return out
 
 
-@unittest.skipUnless(common.have_display() and common.have_cv(), "needs a display and OpenCV")
-class Flow(unittest.TestCase):
+# "home" alone says nothing on a machine with two of them: every text names the work home or machine home
+BARE_HOME = re.compile(r"(?<!work )(?<!machine )\bhome\b(?![- ]switch)", re.IGNORECASE)
+
+
+class FlowBase:
+    """What every GUI run with the AI controller on is checked for (also used by test_look_flow.py)."""
     maxDiff = None
 
     def run_flow(self, plan, job_settings=None, answers=None, events=None, config=None, calibration=None, **kw):
         kw.setdefault("generate_first", True)
         opts = common.ai_opts(plan, job_settings or JOB, answers, events, config, calibration, **kw)
-        for key in ("linger_s", "job_seconds"):
+        for key in ("linger_s", "job_seconds", "time_limit"):
             if key in kw:
                 opts[key] = kw[key]
-        res = common.run_gui("ai_flow", opts)
+        res = common.run_gui("ai_flow", opts, show=bool(kw.get("show")))
         self.assertTrue(res["ok"], f"{res.get('error')}\n{res.get('stderr_tail', '')}")
         log = "\n".join(res.get("log", []))
         self.assertNotIn("Traceback", log)
@@ -109,11 +182,51 @@ class Flow(unittest.TestCase):
             self.assertEqual(p.get("posts_while_waiting", []), [], "something was sent while a proposal waited")
         for text in ai_texts(res):
             self.assertIsNone(VOLUME.search(text), text)            # in every run: no volume is shown or written
+            words = re.sub(r"\S*[\\/]\S*", "", text)               # (folder names are not the program's words)
+            self.assertIsNone(BARE_HOME.search(words), text)         # ... and never "home" without saying which
+        self.check_looks(res)
         return res
 
-    def common_end(self, res, full_back=True):
+    def check_looks(self, res):
+        """Version 2, in every run: nothing is sent while a look card waits; a look file cannot spend ink;
+        a look is no spray run in the run log; no pass is sent before a look was confirmed."""
+        cards = res.get("looks", [])
+        for lk in cards:
+            self.assertEqual(lk.get("posts_while_waiting", []), [], "something was sent while a look card waited")
+        files = look_uploads(res)
+        for u in files:
+            lines = u["text"].splitlines()
+            self.assertEqual(ai.look_file_problem(u["text"]), "")
+            self.assertFalse(any(re.search(r"\bZ", ln) for ln in lines), "a look file with a pump (Z) word")
+            self.assertEqual({ln for ln in lines if ln.startswith("M280")}, {"M280 P0 S0"})     # trigger closed throughout
+            self.assertFalse(any(ln.split()[0] in ("G1", "G2", "G3") for ln in lines if ln.strip()), "a spray-speed move")
+            self.assertEqual([ln for ln in lines if ln[:4] in ("M106", "M107")][-1], "M107 P0")      # air off at the end
+            self.assertEqual((lines[6], lines[-1]), ("G28 X Y", "G28 X Y"))                         # machine home first and last
+            travel = [ln for ln in lines if ln.startswith("G0")]
+            self.assertEqual(len(travel), 1)
+            x, y = (float(v) for v in re.match(r"G0 X(-?[\d.]+) Y(-?[\d.]+) F800$", travel[0]).groups())
+            self.assertTrue(0.0 <= x <= 200.0 and 0.0 <= y <= 200.0, travel[0])
+            self.assertEqual(u["state"], "Operational")
+        rows = (res.get("notes") or {}).get("run_rows") or []
+        look_rows = [r for r in rows if "AI controller: LOOK" in str(r.get("comments"))]
+        for r in look_rows:
+            self.assertEqual((str(r["num_passes"]), str(r["servo_angle"])), ("0", "0"), r)
+            self.assertIn("not a spray run", r["comments"])
+        passes = pass_uploads(res) if (res.get("notes") or {}).get("full_file") else []
+        if passes:
+            self.assertTrue(files, "a pass was sent without a look before it")
+            confirmed = [lk for lk in cards if (lk.get("answer") == "confirm" and lk.get("pressed"))
+                         or (lk.get("then") == "confirm" and lk.get("then_pressed"))]
+            self.assertTrue(confirmed, "a pass was sent although Confirm was never pressed")
+            first = position(res, passes[0]["n"])
+            self.assertGreaterEqual(first, confirmed[0]["n_requests"], "a pass was sent before its look card")
+            self.assertLess(files[0]["n"], passes[0]["n"])
+            self.assertTrue(all(ai.gcode_layers(p["text"]) for p in passes))
+        return files
+
+    def common_end(self, res, full_back=True, work_home=(100.0, 100.0)):
         n = res["notes"]
-        self.assertEqual(n["work_home"], [100.0, 100.0])            # the saved work home is never touched
+        self.assertEqual(n["work_home"], list(work_home))           # the saved work home is never touched
         self.assertEqual(n["switch_state"], "normal")
         self.assertEqual(n["phase"], "idle")
         if full_back:
@@ -122,6 +235,10 @@ class Flow(unittest.TestCase):
             self.assertEqual(uploads(res)[-1]["text"], full)                     # and in OctoPrint
             self.assertEqual(uploads(res)[-1]["form"], {"select": "true", "print": "false"})
             self.assertTrue(n["last_generated_is_current"])
+
+
+@unittest.skipUnless(common.have_display() and common.have_cv(), "needs a display and OpenCV")
+class Flow(FlowBase, unittest.TestCase):
 
     # ---------- the normal course ----------
     def test_approve_every_proposal(self):
@@ -144,10 +261,16 @@ class Flow(unittest.TestCase):
         self.assertRegex(P[0]["wants"], r"Shift the next pass 0\.\d\d mm left \(X -0\.\d\d\) and 0\.\d\d mm up \(Y \+0\.\d\d\)\.")
         self.assertIn(f"{abs(s1[0]):.2f} mm left (X {s1[0]:+.2f})", P[0]["card"])
         self.assertIn("limited to 0.5 mm per pass", P[0]["card"])
-        # the files really sent: pass 1 unshifted, pass 2 and 3 moved by exactly what was approved
+        # the files really sent: pass 1 where the look put the job (version 2; the simulated mold lies 3.5 mm
+        # right of and 1.0 mm below the work home, the middle of this job's circle 5.25 mm right of it), pass 2
+        # and 3 moved from there by exactly what was approved
         files = pass_uploads(res)
         self.assertEqual(len(files), 3)
-        self.assertEqual(shift_of(files[0]["text"], n["full_file"]), (0.0, 0.0))
+        self.assertEqual(len(look_uploads(res)), 1)
+        base = shift_of(files[0]["text"], n["full_file"])
+        self.assertAlmostEqual(base[0], n["base"][0], delta=0.0101)
+        self.assertAlmostEqual(base[1], n["base"][1], delta=0.0101)
+        self.assertLess(dist((base[0] + 1.75, base[1] + 1.0)), TOL)
         for f, total in zip(files[1:], (P[0]["total"], P[1]["total"])):
             got = shift_of(f["text"], files[0]["text"])
             self.assertAlmostEqual(got[0], total[0], delta=0.0101)
@@ -155,10 +278,13 @@ class Flow(unittest.TestCase):
         # the loop closes: each applied shift brings the spray nearer to the middle
         self.assertLess(dist(truth[1]), dist(truth[0]) - 0.4)
         self.assertLess(dist(truth[2]), dist(truth[1]) - 0.2)
-        self.assertLess(dist(truth[2]), 0.2)
-        self.assertLess(dist(n["last_card"]["centre"]), 0.2 + TOL)
+        # (70 % of what was read is corrected, and the reading of these pictures is good to TOL)
+        left = 0.3 * dist(truth[1]) + 0.7 * TOL
+        self.assertLess(dist(truth[2]), left)
+        self.assertLess(dist(n["last_card"]["centre"]), left + TOL)
         # one upload and one start per pass, each while the machine was idle
-        self.assertEqual(len(job_posts(res, "start")), 3 + 1)
+        self.assertEqual(len(spray_starts(res)), 3 + 1)
+        self.assertEqual(len(job_posts(res, "start")), 1 + 3 + 1)      # the look, the passes, the normal job
         self.assertTrue(all(f["state"] == "Operational" and f["status"] == 201 for f in files))
         # the record of it
         text = "\n".join(n["records"])
@@ -167,7 +293,8 @@ class Flow(unittest.TestCase):
         self.assertIn("JOB ENDED: all 3 pass(es) were run", text)
         self.assertIn("WANTS Shift the next pass", n["ai_log"])
         self.assertIn("YOU CHOSE: APPROVE", n["ai_log"])
-        rows = n["run_rows"]
+        self.assertEqual(len(n["run_rows"]), 4)                        # the look has a row of its own
+        rows = [r for r in n["run_rows"] if "AI controller: LOOK" not in r["comments"]]
         self.assertEqual(len(rows), 3)
         self.assertEqual(sorted(r["comments"][:26] for r in rows),
                          [f"AI controller: pass {k} of 3" for k in (1, 2, 3)])
@@ -184,7 +311,7 @@ class Flow(unittest.TestCase):
         self.assertEqual(files[1]["text"], files[0]["text"])        # nothing moved, nothing changed
         self.assertEqual(files[2]["text"], files[0]["text"])
         self.assertEqual("\n".join(res["notes"]["records"]).count("YOU CHOSE: RUN UNCHANGED"), 2)
-        self.assertEqual(len(job_posts(res, "start")), 3)
+        self.assertEqual(len(spray_starts(res)), 3)
         self.common_end(res)
 
     def test_pass_delay_is_kept_between_passes(self):
@@ -192,7 +319,7 @@ class Flow(unittest.TestCase):
         is not sent before that time has gone by since the last one ended, however fast the answer comes."""
         res = self.run_flow([dict(e0_mm=(-0.9, 0.4), ink=INK)], job(passes=2, delay=6), answers=["approve"], think_s=0.3)
         files = pass_uploads(res)
-        after = [r for r in res["requests"] if r["n"] > job_posts(res, "start")[0]["n"]]
+        after = [r for r in res["requests"] if r["n"] > spray_starts(res)[0]["n"]]
         printing = next(k for k, r in enumerate(after) if r["state_before"] == "Printing")
         ended = next(r["t"] for r in after[printing:] if r["state_before"] == "Operational")     # pass 1 is over
         sent = next(r["t"] for r in res["requests"] if r["n"] == files[1]["n"])
@@ -207,14 +334,14 @@ class Flow(unittest.TestCase):
         self.assertIn("starts in", p["delay_status"])
         self.assertEqual(p["stop_enabled_in_delay"], "normal")
         self.assertEqual(len(pass_uploads(res)), 1)
-        self.assertEqual(len(job_posts(res, "start")), 1)
+        self.assertEqual(len(spray_starts(res)), 1)
         self.assertIn("you stopped it after pass 1", "\n".join(res["notes"]["records"]))
         self.common_end(res)
 
     def test_stop_at_a_proposal(self):
         res = self.run_flow([dict(e0_mm=(-0.9, 0.4), ink=INK)], answers=["stop"])
         self.assertEqual(len(pass_uploads(res)), 1)
-        self.assertEqual(len(job_posts(res, "start")), 1)
+        self.assertEqual(len(spray_starts(res)), 1)
         text = "\n".join(res["notes"]["records"])
         self.assertIn("YOU CHOSE: STOP", text)
         self.assertIn("you stopped it after pass 1; the remaining 2 pass(es) were not run", text)
@@ -281,9 +408,13 @@ class Flow(unittest.TestCase):
         res = self.run_flow([dict(e0_mm=(-0.9, 0.4), ink=INK)], answers=["approve", "approve"],
                             events={"double_start": True, "double_click": True, "at_proposal_1": "start_again"})
         self.assertEqual(len(pass_uploads(res)), 3)
-        self.assertEqual(len(job_posts(res, "start")), 3)
+        self.assertEqual(len(look_uploads(res)), 1)                         # one look, however often Start was pressed
+        self.assertEqual(len(job_posts(res, "start")), 1 + 3)
         self.assertEqual(res["proposals"][0]["posts_on_second_start"], 0)   # Start Print while a proposal waits: nothing sent
-        self.assertEqual("\n".join(res["notes"]["records"]).count("YOU CHOSE"), 2)
+        text = "\n".join(res["notes"]["records"])
+        self.assertEqual(text.count("JOB STARTED"), 1)
+        self.assertEqual(text.count("YOU CHOSE: CONFIRM"), 1)               # the look card was double-clicked too
+        self.assertEqual(text.count("YOU CHOSE"), 3)
         self.common_end(res)
 
     def test_total_limit_holds_over_a_long_job(self):
@@ -303,9 +434,13 @@ class Flow(unittest.TestCase):
         self.common_end(res)
 
     def test_shift_that_would_leave_the_bed_is_refused(self):
-        # the sprayed path reaches from the work home 10.5 mm to the right, to X = 199.9: another 0.5 mm would
-        # cross the 200 mm bed limit
-        res = self.run_flow([dict(e0_mm=(0.9, 0.0), ink=INK)], job(passes=2, work_home=(189.4, 100)), answers=["auto"])
+        # the sprayed path reaches from the work home 10.5 mm to the right, to X = 199.8, and the simulated mold
+        # lies where the job expects it (the look moves nothing; for a shape this wide the mold is seen far
+        # enough from the checked view that a second look is taken): another 0.5 mm would cross the 200 mm bed limit
+        res = self.run_flow([dict(e0_mm=(0.9, 0.0), ink=INK)], job(passes=2, work_home=(189.3, 100)), answers=["auto"],
+                            look=[dict(view=(5.25, 0.0)), {}])
+        self.assertEqual(len(look_uploads(res)), 2)
+        self.assertLess(dist(res["notes"]["base"]), TOL)
         p = res["proposals"][0]
         self.assertGreater(p["centre"][0], 0.7)
         self.assertEqual(p["step"], [0.0, 0.0])
@@ -313,7 +448,8 @@ class Flow(unittest.TestCase):
         self.assertEqual(p["answer"], "unchanged")
         files = pass_uploads(res)
         self.assertEqual(files[1]["text"], files[0]["text"])
-        self.assertEqual(res["notes"]["work_home"], [189.4, 100.0])
+        self.assertAlmostEqual(max(float(x) for x in re.findall(r"^G1 X(-?[\d.]+)", files[0]["text"], re.M)), 199.8, delta=TOL)
+        self.assertEqual(res["notes"]["work_home"], [189.3, 100.0])
 
     # ---------- stopping at any moment ----------
     def test_estop_in_the_middle_of_a_pass(self):
@@ -322,7 +458,7 @@ class Flow(unittest.TestCase):
         m112 = next(r["n"] for r in res["requests"] if r["method"] == "POST" and "M112" in str(r.get("json")))
         self.assertEqual([r for r in job_posts(res, "start") if r["n"] > m112], [])
         self.assertEqual([u for u in pass_uploads(res) if u["n"] > m112], [])
-        self.assertEqual(len(job_posts(res, "start")), 2)
+        self.assertEqual(len(spray_starts(res)), 2)
         self.assertIn("E-STOP was pressed", "\n".join(res["notes"]["records"]))
         self.assertIn("Passes run: 1 of 3", "\n".join(res["notes"]["records"]))
         # ink: pass 2 was cut short, so it may have sprayed; pass 3 was never run
@@ -337,14 +473,14 @@ class Flow(unittest.TestCase):
         self.assertIn("M112", res["commands"])
         self.assertEqual(p["after_estop_buttons"], ["disabled"] * 3)
         self.assertEqual(p["uploads_after_estop_click"], 0)          # the card's buttons are dead after E-STOP
-        self.assertEqual(len(job_posts(res, "start")), 1)
+        self.assertEqual(len(spray_starts(res)), 1)
         self.assertIn("E-STOP was pressed", "\n".join(res["notes"]["records"]))
         self.common_end(res)
 
     def test_stop_print_in_the_middle_of_a_pass(self):
         res = self.run_flow([dict(e0_mm=(-0.9, 0.4), ink=INK)], events={"during_pass_1": "stop"})
         self.assertEqual(len(job_posts(res, "cancel")), 1)
-        self.assertEqual(len(job_posts(res, "start")), 1)
+        self.assertEqual(len(spray_starts(res)), 1)
         self.assertEqual(res["proposals"], [])
         self.assertIn("pass 1 ended early", "\n".join(res["notes"]["records"]))
         self.common_end(res)
@@ -378,8 +514,9 @@ class Flow(unittest.TestCase):
         self.assertEqual(files[1]["text"], files[0]["text"])
         self.common_end(res)
 
+    # (cfg_for_passes: set once the look is over, so that the look itself has the usual time)
     def test_no_recording(self):
-        res = self.run_flow([dict(mode="none")], job(passes=2), answers=["auto"], config={"recording_wait_s": 2.0})
+        res = self.run_flow([dict(mode="none")], job(passes=2), answers=["auto"], cfg_for_passes={"recording_wait_s": 2.0})
         self.no_reading(res, "no recording")
 
     def test_unreadable_pictures(self):
@@ -387,19 +524,30 @@ class Flow(unittest.TestCase):
         self.no_reading(res, "only 0 of 18 pictures of the pass could be read")
 
     def test_wrong_folder(self):
-        res = self.run_flow([dict(e0_mm=(-0.9, 0.4), ink=INK)], job(passes=2), answers=["auto"],
+        """Version 2: without the recordings the look finds no mold, so no pass is sprayed at all."""
+        res = self.run_flow([dict(e0_mm=(-0.9, 0.4), ink=INK)], job(passes=2), looks=["confirm", "stop"],
                             config={"recordings_dir": os.path.join(common.tmp_root(), "no_such_folder"), "recording_wait_s": 2.0})
         self.assertIn("Recordings folder not found", res["notes"]["card_on"])     # said when the switch is turned on
-        self.no_reading(res, "does not exist|not found")
+        lk = res["looks"][0]
+        self.assertFalse(lk["found"])
+        self.assertRegex(lk["card"], "Mold not found")
+        self.assertRegex(lk["card"].replace("\n", " "), "does not exist|not found")
+        self.assertEqual(lk["buttons"]["approve"][1], "disabled")
+        self.assertFalse(lk["pressed"])
+        self.assertEqual(lk["posts_after_dead_button"], 0)
+        self.assertEqual(pass_uploads(res), [])
+        self.assertEqual(spray_starts(res), [])
+        self.assertEqual(res["proposals"], [])
+        self.common_end(res)
 
     def test_recording_of_another_job(self):
         res = self.run_flow([dict(mode="wrong", e_mm=(-0.9, 0.4), ink=INK)], job(passes=2), answers=["auto"],
-                            config={"recording_wait_s": 2.0})
+                            cfg_for_passes={"recording_wait_s": 2.0})
         self.no_reading(res, "not the pass that was sent")
 
     def test_recorder_still_writing(self):
         res = self.run_flow([dict(mode="unfinished", e0_mm=(-0.9, 0.4), ink=INK)], job(passes=2), answers=["auto"],
-                            config={"recording_wait_s": 2.0})
+                            cfg_for_passes={"recording_wait_s": 2.0})
         p = res["proposals"][0]
         self.assertIn("had not finished", p["card"])
         self.common_end(res)
@@ -407,21 +555,23 @@ class Flow(unittest.TestCase):
     # ---------- OctoPrint in trouble ----------
     def test_upload_refused(self):
         res = self.run_flow([dict(e0_mm=(-0.9, 0.4), ink=INK)], answers=["approve"],
-                            events={"fail_at_proposal_1": ["POST", "/api/files/local", 500, 1]}, config={"start_timeout_s": 4.0})
-        self.assertEqual(len(job_posts(res, "start")), 1)            # pass 2 never started
-        self.assertIn("pass 2 did not start within 4 s", "\n".join(res["notes"]["records"]))
+                            events={"fail_at_proposal_1": ["POST", "/api/files/local", 500, 1]},
+                            cfg_for_passes={"start_timeout_s": 8.0})
+        self.assertEqual(len(spray_starts(res)), 1)                  # pass 2 never started
+        self.assertIn("pass 2 did not start within 8 s", "\n".join(res["notes"]["records"]))
         self.common_end(res)
 
     def test_start_refused(self):
         res = self.run_flow([dict(e0_mm=(-0.9, 0.4), ink=INK)], answers=["approve"],
-                            events={"fail_at_proposal_1": ["POST", "/api/job", 409, 1]}, config={"start_timeout_s": 4.0})
-        self.assertEqual(len([r for r in job_posts(res, "start") if r["status"] == 204]), 1)
-        self.assertIn("pass 2 did not start within 4 s", "\n".join(res["notes"]["records"]))
+                            events={"fail_at_proposal_1": ["POST", "/api/job", 409, 1]},
+                            cfg_for_passes={"start_timeout_s": 8.0})
+        self.assertEqual(len([r for r in spray_starts(res) if r["status"] == 204]), 1)
+        self.assertIn("pass 2 did not start within 8 s", "\n".join(res["notes"]["records"]))
         self.common_end(res)
 
     def test_setting_changed_while_a_proposal_waits(self):
         res = self.run_flow([dict(e0_mm=(-0.9, 0.4), ink=INK)], answers=["approve"], events={"at_proposal_1": "change_setting"})
-        self.assertEqual(len(job_posts(res, "start")), 1)
+        self.assertEqual(len(spray_starts(res)), 1)
         self.assertIn("a setting was changed", "\n".join(res["notes"]["records"]))
         self.assertEqual(res["notes"]["work_home"], [100.0, 100.0])
 
@@ -450,7 +600,7 @@ class Flow(unittest.TestCase):
         unclog = [u for u in uploads(res) if u["name"] != "raster.gcode" and not u["name"].startswith("PREVIEW")]
         self.assertEqual(len(unclog), 1)
         self.assertTrue(files[2]["n"] < unclog[0]["n"] < files[3]["n"])
-        self.assertEqual(len(job_posts(res, "start")), 5 + 1)
+        self.assertEqual(len(spray_starts(res)), 5 + 1)
         self.assertEqual(res["notes"]["angle_box"], "29")
         # the ink row counts the dry passes; Unclog itself moves no pump
         self.assertEqual(P[0]["ink"], "1 pass sprayed so far, with a wet spot seen. Pass 2 spends ink again.")
@@ -515,11 +665,16 @@ class Flow(unittest.TestCase):
         self.assertEqual(p["spot"], "too much")
         self.assertEqual((p["angle_from"], p["angle_to"]), (29, 27))
         self.assertIn("Lower the trigger angle from 29 to 27 degrees", p["wants"])
-        files = [u for u in uploads(res) if u["name"] == "raster.gcode"]
-        # Generate, pass 1 at 29, pass 2 at 27, and the whole job put back as the angle box now says (27)
-        self.assertEqual([set(angle_in(f["text"])) for f in files], [{29}, {29}, {27}, {27}])
-        self.assertEqual(res["notes"]["angle_box"], "27")
-        self.assertIn("The trigger angle is now 27 degrees (it was 29)", "\n".join(res["notes"]["records"]))
+        files = [u for u in uploads(res) if u["name"] == "raster.gcode" and not is_look(u["text"])]
+        # Generate, pass 1 at 29, pass 2 at 27; then (version 2) the operator's own starting angle goes back
+        # into the Trigger box and the whole job is put back with it
+        self.assertEqual([set(angle_in(f["text"])) for f in files], [{29}, {29}, {27}, {29}])
+        self.assertEqual(res["notes"]["angle_box"], "29")
+        said = "Trigger angle last in use: 27 degrees. The Trigger box is back at your starting angle, 29 degrees."
+        self.assertIn(said, "\n".join(res["notes"]["records"]))
+        self.assertIn(said, res["notes"]["final_card"].replace("\n", " "))
+        self.assertEqual(res["notes"]["limits"], [23.0, 35.0])       # 6 degrees either side of the operator's start
+        self.common_end(res)
 
     def test_brush_put_back_differently(self):
         """Nozzle tip 6 px to the side of where the reference has it: the landing place is taken to have moved

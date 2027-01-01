@@ -16,8 +16,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 
-QUICK = ["test_rules", "test_measurement"]
-GUI = ["test_off_identical", "test_pass_files", "test_ai_flow", "test_replay"]
+QUICK = ["test_rules", "test_look_rules", "test_measurement", "test_look_pictures"]
+GUI = ["test_off_identical", "test_pass_files", "test_ai_flow", "test_look_flow", "test_replay"]
 
 
 def main(argv):
